@@ -1,0 +1,554 @@
+---
+title: "Skin Cancer EDA"
+format: pdf
+---
+
+Abstract (a paragraph): high-level summary of your work.
+Introduction: Background and other information necessary to understand your work.
+Method: What you did in some detail. (EDA and how you chose the model)
+Result: What you found (need ICC and interpret it for mixed effects models)
+Validation: Detailed model checking to justify the result need to find a published paper that supports or rejects your work. If rejects, explain how different. put the paper as a footnote
+
+Discussion: What you think this means and what are the next steps.
+Appendix: All the supporting results and details that may get in the way of your argument goes here.
+Model checking details, figures that are not crucial***
+
+
+```{r}
+#| label: libraries
+#| echo: false
+#| warning: false
+#| message: false
+
+library(tidyverse)
+library(ggplot2)
+library(haven)
+library(MASS)
+library(glmmTMB)
+library(lme4)
+library(pscl)
+library(gridExtra)
+library(DHARMa) 
+library(performance)
+library(see)
+library(car)
+library(AER)
+library(dplyr)
+library(corrplot)
+library(DescTools)
+library(ggpubr)
+library(psych) 
+
+```
+
+# Read in Data
+
+```{r}
+#| label: read in data
+#| echo: false
+
+skin <- read_dta("skin.dta")
+
+skin <- skin %>% 
+  rename("new_cancer" = "y", "treatment" = "trt")
+
+skin_wide <- skin %>%
+  dplyr::select(-center) %>%
+  pivot_wider(
+    id_cols = c(id, age, skin, gender, exposure, treatment),
+    names_from = year,
+    values_from = new_cancer,
+    names_prefix = "Year_"
+  )
+
+# Get unique patients
+unique_patients <- skin %>% distinct(id, .keep_all = TRUE)
+
+```
+
+# Exploratory Data Analysis 
+
+In order to determine which model is most appropriate for this data, we must first look at the distributions of the variables. The outcome variable, number of new cancer spots appearing each year post treatment, is shown below through side-by-side box plots. The distribution for each year of the five years post treatment is strongly skewed and zero inflated. 
+
+### observed (graphs and tables)
+
+```{r}
+#| label: new cancers 
+#| echo: false
+
+ggplot(skin, aes(x = factor(year), y = new_cancer)) +
+  geom_boxplot(alpha = 0.7, outlier.alpha = 0.5) +
+  labs(
+    title = "Distribution of New Cancer Spots by Year",
+    x = "Years Post Treatment",
+    y = "New Cancer Spots"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold", size = 14)
+  )
+
+```
+
+Looking at the other variables in the data set (shown in appendix), the age distribution is sightly left skewed, with a minimum age of 28 and a maximum age of 84. For gender, there are more than double the number of males (1160) than females (523). The exposure count of past cancers is right skewed. Skin type and treatment are relatively even. 
+
+Based on this initial analysis of the variable distributions, a poisson, negative binomial, or zero-inflated model will likely be best for the data. Since we have correlated patient data, we will also look at complete, partial, and no pooling models. 
+
+```{r}
+#| label: total counts per variable (appendix)
+#| echo: false
+#| fig-align: center
+
+skin %>% distinct(id, .keep_all = TRUE) %>% count(gender)
+skin %>% distinct(id, .keep_all = TRUE) %>% count(skin)
+skin %>% distinct(id, .keep_all = TRUE) %>% count(treatment)
+skin %>% count(new_cancer)
+
+```
+
+```{r}
+#| label: variable distributions (appendix)
+#| echo: false
+#| fig-align: center
+
+# Create histogram of age distribution
+ggplot(unique_patients, aes(x = age)) +
+  geom_histogram(bins = 20, fill = "steelblue", color = "white") +
+  labs(
+    title = "Distribution of Patient Ages",
+    x = "Age (years)",
+    y = "Number of Patients"
+  ) +
+  theme_minimal()
+
+# Create histogram of age distribution
+ggplot(unique_patients, aes(x = exposure)) +
+  geom_histogram(bins = 20, fill = "steelblue", color = "white") +
+  labs(
+    title = "Distribution of Past Cancer Exposures",
+    x = "Age (years)",
+    y = "Number of Patients"
+  ) +
+  theme_minimal()
+
+
+```
+
+Since the data is correlated by patient, below is a graph of the individual patient trajectories based on treatment group. From this we can see a lot of variability, but the new cancer counts remain very low in numbers with many patients at zero. 
+
+```{r}
+ggplot(skin) + 
+  aes(x = year, y = new_cancer, group = id, color = factor(id)) +
+  geom_line(alpha = 0.4) + 
+  facet_grid(.~treatment, labeller = labeller(
+    treatment = c("0" = "Placebo", "1" = "Beta-carotene")
+  )) + 
+  theme(legend.position = "none") +
+  labs(
+    title = "Individual Patient Trajectories by Treatment Group",
+    x = "Years Post Treatment",
+    y = "New Cancer Spots"
+  )
+```
+
+```{r}
+ggplot(skin) + 
+  aes(x = year, y = new_cancer, color = treatment) + 
+  facet_grid(.~treatment, labeller = labeller(
+    treatment = c("0" = "Placebo", "1" = "Beta-carotene")
+  )) + 
+  theme(legend.position="none") +
+  labs(
+    title = "Distribution of New Cancer Spots by Year and Treatment Group",
+    x = "Years Post Treatment",
+    y = "New Cancer Spots"
+  ) +
+  geom_jitter(alpha = 0.3) + 
+  geom_violin(fill = "white", color = "black", alpha = 0.6)
+```
+
+
+```{r}
+# ============================================================================
+# EDA: COLLINEARITY AND ADDITIONAL CHECKS
+# Skin Cancer Prevention Study
+# ============================================================================
+
+library(tidyverse)
+library(corrplot)
+library(ggpubr)
+library(car)  # for VIF
+library(psych)  # for correlation matrix with significance
+
+# Your data is in a dataframe called 'skin'
+# Variables: id, center, age, skin, gender, exposure, new_cancer, treatment, year
+
+```
+
+
+```{r}
+# ============================================================================
+# 1. COLLINEARITY: CONTINUOUS VARIABLES
+# ============================================================================
+
+# Age vs. Exposure correlation
+# ----------------------------------------------------------------------------
+# For baseline data only (avoid pseudo-replication from repeated measures)
+baseline_data <- skin %>% 
+  filter(year == 1)
+
+# Pearson correlation
+cor_age_exposure <- cor.test(baseline_data$age, baseline_data$exposure)
+print(cor_age_exposure)
+
+# Spearman correlation (more robust)
+cor_age_exposure_spearman <- cor.test(baseline_data$age, baseline_data$exposure, 
+                                       method = "spearman")
+print(cor_age_exposure_spearman)
+
+# Visualization
+ggplot(baseline_data, aes(x = age, y = exposure)) +
+  geom_point(alpha = 0.3) +
+  geom_smooth(method = "loess", se = TRUE, color = "blue") +
+  geom_smooth(method = "lm", se = FALSE, color = "red", linetype = "dashed") +
+  labs(title = "Age vs. Previous Cancer Exposure",
+       subtitle = paste("Spearman r =", 
+                       round(cor_age_exposure_spearman$estimate, 3),
+                       ", p =", 
+                       round(cor_age_exposure_spearman$p.value, 4)),
+       x = "Age (years)",
+       y = "Number of Previous Skin Cancers") +
+  theme_minimal()
+
+# Interpretation:
+# |r| < 0.3: weak correlation (no concern)
+# 0.3 < |r| < 0.7: moderate correlation (monitor)
+# |r| > 0.7: strong correlation (potential collinearity issue)
+```
+
+
+```{r}
+# ============================================================================
+# 2. COLLINEARITY: CATEGORICAL VARIABLES
+# ============================================================================
+
+# Treatment vs. Gender
+# ----------------------------------------------------------------------------
+table_treat_gender <- table(baseline_data$treatment, baseline_data$gender)
+print("Treatment by Gender:")
+print(table_treat_gender)
+print(prop.table(table_treat_gender, margin = 1))  # Row percentages
+
+chi_treat_gender <- chisq.test(table_treat_gender)
+print(chi_treat_gender)
+
+# Cramér's V for effect size
+cramers_v <- sqrt(chi_treat_gender$statistic / 
+                   (sum(table_treat_gender) * (min(dim(table_treat_gender)) - 1)))
+print(paste("Cramér's V:", round(cramers_v, 3)))
+
+# Interpretation:
+# V < 0.1: negligible association
+# 0.1 < V < 0.3: weak association
+# 0.3 < V < 0.5: moderate association
+# V > 0.5: strong association
+
+# Repeat for other pairs:
+# - Treatment vs. Skin
+# ----------------------------------------------------------------------------
+table_treat_skin <- table(baseline_data$treatment, baseline_data$skin)
+print("Treatment by Skin:")
+print(table_treat_skin)
+print(prop.table(table_treat_skin, margin = 1))  # Row percentages
+
+chi_treat_skin <- chisq.test(table_treat_skin)
+print(chi_treat_skin)
+
+# Cramér's V for effect size
+cramers_v2 <- sqrt(chi_treat_skin$statistic / 
+                   (sum(table_treat_skin) * (min(dim(table_treat_skin)) - 1)))
+print(paste("Cramér's V:", round(cramers_v2, 3)))
+
+# - Gender vs. Skin
+# ----------------------------------------------------------------------------
+table_skin_gender <- table(baseline_data$skin, baseline_data$gender)
+print("Gender by Skin:")
+print(table_skin_gender)
+print(prop.table(table_skin_gender, margin = 1))  # Row percentages
+
+chi_skin_gender <- chisq.test(table_skin_gender)
+print(chi_skin_gender)
+
+# Cramér's V for effect size
+cramers_v3 <- sqrt(chi_skin_gender$statistic / 
+                   (sum(table_skin_gender) * (min(dim(table_skin_gender)) - 1)))
+print(paste("Cramér's V:", round(cramers_v3, 3)))
+```
+
+```{r}
+# ============================================================================
+# 3. COLLINEARITY: CONTINUOUS VS. CATEGORICAL
+# ============================================================================
+
+# Age by Treatment 
+ggplot(baseline_data, aes(x = factor(treatment, labels = c("Placebo", "Beta-carotene")), 
+                           y = age)) +
+  geom_boxplot(fill = "lightblue", alpha = 0.7) +
+  geom_jitter(width = 0.2, alpha = 0.2) +
+  stat_compare_means(method = "t.test") +
+  labs(title = "Age Distribution by Treatment Group",
+       x = "Treatment",
+       y = "Age (years)") +
+  theme_minimal()
+
+t_test_age <- t.test(age ~ treatment, data = baseline_data)
+print(t_test_age)
+
+# Age by Gender
+t_test_age2 <- t.test(age ~ gender, data = baseline_data)
+print(t_test_age2)
+
+# Age by Skin
+t_test_age3 <- t.test(age ~ skin, data = baseline_data)
+print(t_test_age3)
+
+# Exposure by Treatment
+t_test_exposure <- t.test(exposure ~ treatment, data = baseline_data)
+print(t_test_exposure)
+
+# Exposure by Gender
+t_test_exposure2 <- t.test(exposure ~ gender, data = baseline_data)
+print(t_test_exposure2)
+
+# Exposure by Skin
+t_test_exposure3 <- t.test(exposure ~ skin, data = baseline_data)
+print(t_test_exposure3)
+```
+
+```{r}
+# ============================================================================
+# 4. BASELINE BALANCE CHECK (CRITICAL FOR RCT)
+# ============================================================================
+
+# Create Table 1: Baseline characteristics by treatment
+baseline_summary <- baseline_data %>%
+  group_by(treatment) %>%
+  summarise(
+    n = n(),
+    Age_mean = mean(age, na.rm = TRUE),
+    Age_sd = sd(age, na.rm = TRUE),
+    Exposure_median = median(exposure, na.rm = TRUE),
+    Exposure_IQR = IQR(exposure, na.rm = TRUE),
+    Gender_male_pct = mean(gender == 1, na.rm = TRUE) * 100,
+    Skin_burns_pct = mean(skin == 1, na.rm = TRUE) * 100
+  )
+print(baseline_summary)
+
+# Statistical tests for balance
+# Age
+t.test(age ~ treatment, data = baseline_data)
+
+# Exposure (use Wilcoxon due to skewness)
+wilcox.test(exposure ~ treatment, data = baseline_data)
+
+# Gender
+chisq.test(table(baseline_data$treatment, baseline_data$gender))
+
+# Skin
+chisq.test(table(baseline_data$treatment, baseline_data$skin))
+```
+
+```{r}
+# ============================================================================
+# 5. OVERDISPERSION CHECK
+# ============================================================================
+
+# Calculate variance-to-mean ratio
+overdispersion_check <- skin %>%
+  group_by(year) %>%
+  summarise(
+    mean_cancer = mean(new_cancer, na.rm = TRUE),
+    var_cancer = var(new_cancer, na.rm = TRUE),
+    dispersion_ratio = var_cancer / mean_cancer
+  )
+print("Overdispersion check by Year:")
+print(overdispersion_check)
+
+# Overall
+overall_mean <- mean(skin$new_cancer, na.rm = TRUE)
+overall_var <- var(skin$new_cancer, na.rm = TRUE)
+print(paste("Overall dispersion ratio:", round(overall_var / overall_mean, 2)))
+
+# Interpretation:
+# Ratio ≈ 1: Poisson appropriate
+# Ratio > 1: Overdispersion present → Consider Negative Binomial
+# Ratio >> 1 (e.g., > 2-3): Strong overdispersion
+```
+
+```{r}
+# ============================================================================
+# 6. ZERO-INFLATION ASSESSMENT
+# ============================================================================
+
+# Observed proportion of zeros
+observed_zeros <- mean(skin$new_cancer == 0)
+print(paste("Observed proportion of zeros:", round(observed_zeros, 3)))
+
+# Expected zeros under Poisson with lambda = mean
+lambda <- mean(skin$new_cancer)
+expected_zeros_poisson <- exp(-lambda)
+print(paste("Expected zeros under Poisson:", round(expected_zeros_poisson, 3)))
+
+# Ratio
+zero_ratio <- observed_zeros / expected_zeros_poisson
+print(paste("Ratio (observed/expected):", round(zero_ratio, 2)))
+
+# By year
+zero_by_year <- skin %>%
+  group_by(year) %>%
+  summarise(
+    prop_zeros = mean(new_cancer == 0),
+    mean_cancer = mean(new_cancer),
+    expected_zeros = exp(-mean_cancer),
+    ratio = prop_zeros / expected_zeros
+  )
+print("Zero-inflation by Year:")
+print(zero_by_year)
+
+# Interpretation:
+# Ratio ≈ 1: No excess zeros
+# Ratio > 1.5: Potential zero-inflation → Consider ZIP/ZINB models
+```
+
+```{r}
+# ============================================================================
+# 7. WITHIN-SUBJECT CORRELATION
+# ============================================================================
+
+# Calculate correlation between consecutive time points
+# This helps choose GEE working correlation structure
+
+# Create wide format data
+wide_data <- skin %>%
+  dplyr::select(id, year, new_cancer) %>%
+  pivot_wider(names_from = year, values_from = new_cancer, names_prefix = "Year_")
+
+# Correlation matrix
+cor_matrix <- cor(wide_data[, -1], use = "pairwise.complete.obs", method = "spearman")
+print("Within-subject correlation matrix:")
+print(round(cor_matrix, 3))
+
+# Visualize
+corrplot(cor_matrix, method = "number", type = "upper",
+         title = "Within-Subject Correlation Structure",
+         mar = c(0,0,2,0))
+
+# Interpretation for GEE:
+# - If correlations decay with time lag → AR(1) structure
+# - If correlations similar across all pairs → Exchangeable structure
+# - If no clear pattern → Independent or Unstructured
+```
+
+```{r}
+# ============================================================================
+# 8. OUTLIER ASSESSMENT
+# ============================================================================
+
+# Identify extreme values
+quantile_99 <- quantile(skin$new_cancer, 0.99, na.rm = TRUE)
+outliers <- skin %>%
+  filter(new_cancer >= quantile_99) %>%
+  arrange(desc(new_cancer))
+
+print(paste("Number of observations >= 99th percentile:", nrow(outliers)))
+print(paste("99th percentile value:", quantile_99))
+
+# How many subjects have at least one extreme count?
+subjects_with_outliers <- outliers %>%
+  distinct(id) %>%
+  nrow()
+
+print(paste("Number of subjects with extreme counts:", subjects_with_outliers))
+
+# Plot outliers over time
+ggplot(outliers, aes(x = year, y = new_cancer, color = factor(treatment))) +
+  geom_point(size = 3) +
+  geom_line(aes(group = id), alpha = 0.3) +
+  labs(title = "Extreme Cancer Counts (≥99th percentile) Over Time",
+       x = "Year Post Treatment",
+       y = "New Cancer Spots",
+       color = "Treatment") +
+  scale_color_manual(values = c("darkgray", "steelblue"),
+                     labels = c("Placebo", "Beta-carotene")) +
+  theme_minimal()
+```
+
+```{r}
+# ============================================================================
+# 9. TREATMENT EFFECT OVER TIME
+# ============================================================================
+
+# Mean counts by treatment and year
+mean_by_treat_year <- skin %>%
+  group_by(treatment, year) %>%
+  summarise(
+    mean_cancer = mean(new_cancer, na.rm = TRUE),
+    median_cancer = median(new_cancer, na.rm = TRUE),
+    se = sd(new_cancer, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  )
+
+# Plot interaction
+ggplot(mean_by_treat_year, aes(x = year, y = mean_cancer, 
+                                color = factor(treatment, labels = c("Placebo", "Beta-carotene")),
+                                group = treatment)) +
+  geom_line(size = 1) +
+  geom_point(size = 3) +
+  geom_errorbar(aes(ymin = mean_cancer - se, ymax = mean_cancer + se), width = 0.2) +
+  labs(title = "Mean New Cancer Counts Over Time by Treatment",
+       x = "Year Post Treatment",
+       y = "Mean New Cancer Spots",
+       color = "Treatment") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+# Interpretation:
+# - Parallel lines → No interaction, treatment effect constant
+# - Non-parallel lines → Interaction present, treatment effect varies over time
+```
+
+```{r}
+# ============================================================================
+# 10. MISSING DATA PATTERN
+# ============================================================================
+
+# Check if all subjects have 5 measurements
+measurements_per_subject <- skin %>%
+  group_by(id) %>%
+  summarise(n_years = n())
+
+table(measurements_per_subject$n_years)
+
+# Dropout pattern
+ggplot(measurements_per_subject, aes(x = n_years)) +
+  geom_bar(fill = "steelblue") +
+  labs(title = "Distribution of Follow-up Years per Subject",
+       x = "Number of Years with Data",
+       y = "Number of Subjects") +
+  theme_minimal()
+
+# Is dropout related to treatment?
+dropout_data <- skin %>%
+  group_by(id) %>%
+  summarise(
+    treatment = first(treatment),
+    max_year = max(year),
+    completed_study = ifelse(max_year == 5, 1, 0)
+  )
+
+table(dropout_data$treatment, dropout_data$completed_study)
+chisq.test(table(dropout_data$treatment, dropout_data$completed_study))
+```
+
+

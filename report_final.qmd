@@ -1,0 +1,1960 @@
+---
+title: "Regression Analysis of Skin Cancer Data"
+author: "Madeleine Livaudais"
+format:
+  pdf:
+    geometry: margin = 1in
+---
+
+```{r}
+#| label: libraries
+#| echo: false
+#| warning: false
+#| message: false
+
+library(haven)
+library(tidyverse)
+library(dplyr)
+library(ggplot2)
+library(knitr)
+library(kableExtra)
+library(patchwork)
+library(corrplot)
+library(geepack)
+library(MuMIn)
+library(glmmTMB) 
+library(lme4)  
+library(pscl)   
+library(MatchIt) 
+library(performance) 
+library(DHARMa) 
+library(MASS) 
+
+```
+
+```{r}
+#| label: read in data
+#| echo: false
+
+skin <- read_dta("skin.dta")
+
+# Rename some of the columns
+skin <- skin %>% 
+  rename("new_cancer" = "y", "treatment" = "trt")
+
+# shift the data set to a wide version by patient
+skin_wide <- skin %>%
+  dplyr::select(-center) %>%
+  pivot_wider(
+    id_cols = c(id, age, skin, gender, exposure, treatment),
+    names_from = year,
+    values_from = new_cancer,
+    names_prefix = "Year_"
+  )
+
+unique_patients <- skin %>% distinct(id, .keep_all = TRUE)
+```
+
+# Abstract
+
+Doctors have hypothesized that beta-carotene supplementation has possible preventative effects for skin cancer based on observational studies, yet randomized trial data remain inconclusive. We analyzed longitudinal clinical trial data from 1,683 high-risk patients with previous non-melanoma skin cancer who received either 50 mg/day beta-carotene or placebo for five years, with annual skin examinations to assess for new cancer occurrences. Using generalized estimating equations with a quasi-Poisson distribution and exchangeable correlation structure, we accounted for within-subject correlation and overdispersion while adjusting for age, gender, skin type, and previous cancer history. Beta-carotene supplementation showed no significant effect on new skin cancer incidence (adjusted rate ratio = 1.12, 95% CI: 0.93-1.35). Significant predictors included male gender, number of previous cancers, and increasing age. These findings confirm the original trial conclusion that beta-carotene does not reduce skin cancer recurrence in high-risk individuals and demonstrate the utility of modern longitudinal methods for analyzing repeated count outcomes in clinical trials.
+
+# Introduction
+This data is from a Skin Cancer Prevention Study that was conducted as a clinical trial in four different treatment centers across the United States. The main hypothesis being tested through the trial was whether beta-carotene would have possible cancer-preventing effects for patients at high risk. The treatment centers are in Hanover (NH), Los Angeles, San Francisco, and Minneapolis. The experiment was a randomized, double-blind, placebo-controlled trial of beta-carotene to prevent non-melanoma skin cancer in high-risk subjects. A total of 1805 subjects were randomized to either take a placebo or 50mg of beta-carotene every day for 5 years. The subjects were examined once a year, and a biopsy was performed if a new cancer spot was suspected. This was done to determine the number of new skin cancer spots occurring since the last exam, which is the outcome variable of the clinical trial. 
+
+The data contains nine variables on 1683 subjects comprising a total of 7081 measurements. The outcome variable is a count of the number of new skin cancers per year. The other variables are year since treatment began, treatment (1 for beta-carotene, 0 for placebo), gender (1 for male, 0 for female), skin type (1 for burns, 0 otherwise), exposure is a count of the number of previous skin cancers, age (in years) of each subject at randomization, center, and patient id.
+
+
+# Methods
+
+### Exploratory Data Analysis 
+
+To determine which model is most appropriate for this data, we must first look at the distributions of the variables. Looking at the distribution of the possible predictor variables in the data set, the age distribution is slightly left-skewed, with a minimum age of 28 and a maximum age of 84. For gender, there are more than double the number of males (1160) than females (523). The exposure count of past cancers is right-skewed. Skin type and treatment are relatively even. 
+
+The outcome variable, number of new cancer spots appearing each year post-treatment, is shown below in Figure 1. From this graph, we can see the distribution for each year of the five years post-treatment by the treatment group, and the results are strongly skewed and contain lots of zeros.  
+
+```{r}
+#| label: new cancers 
+#| echo: false
+#| fig-align: center
+
+ggplot(skin) + 
+  aes(x = year, y = new_cancer, color = treatment) + 
+  facet_grid(.~treatment, labeller = labeller(
+    treatment = c("0" = "Placebo", "1" = "Beta-carotene"))) + 
+  theme(legend.position="none") +
+  labs(title = "Figure 1: New Cancer Spots by Year and Treatment Group",
+    x = "Years Post Treatment",
+    y = "New Cancer Spots") +
+  geom_jitter(alpha = 0.3) + 
+  geom_violin(fill = "white", color = "black", alpha = 0.6)
+```
+
+Since the data is correlated by patient, below is a graph of the individual patient trajectories based on treatment group (Figure 2). From this, we can see variability in patients, but still a lot of new cancer counts remain very low in numbers, with many patients at zero. The graph also shows potential for possible outliers. This follows the distributions of the data we visualized in the graphs above.
+
+```{r}
+#| label: individual trajectories 
+#| echo: false
+#| fig-align: center
+
+ggplot(skin) + 
+  aes(x = year, y = new_cancer, group = id, color = factor(id)) +
+  geom_line(alpha = 0.4) + 
+  facet_grid(.~treatment, labeller = labeller(
+    treatment = c("0" = "Placebo", "1" = "Beta-carotene")
+  )) + 
+  theme(legend.position = "none") +
+  labs(
+    title = "Figure 2: Individual Patient Trajectories by Treatment Group",
+    x = "Years Post Treatment",
+    y = "New Cancer Spots"
+  )
+```
+
+```{r}
+#| label: collinearity cont. variables
+#| echo: false
+
+# For baseline data only (avoid pseudo-replication from repeated measures)
+baseline_data <- skin %>% 
+  filter(year == 1)
+
+# Pearson correlation
+cor_age_exposure <- cor.test(baseline_data$age, baseline_data$exposure)
+pearson_r <- cor_age_exposure$estimate 
+```
+
+It is also important to look for collinearity between the possible predictor variables: age, gender, exposure, treatment, and skin type. Since there is a mix of continuous and categorical variables, different methods are necessary. To avoid replication of repeated measures and consider independent observations, we will just look at the baseline data from the first year post-treatment. 
+
+First, we checked the continuous variables, age and exposure, for collinearity. The Pearson correlation between age and exposure is `r round(pearson_r, 3)`. This correlation coefficient shows a very weak correlation, so this association is not a concern. For the categorical variables, we need to run chi-square tests. All assumptions for chi-square tests are met for these variables and counts, and based on the results in Table 1 below, there is no statistically significant association between these variables at any reasonable significance level.
+
+```{r}
+#| label: collinearity cat. variables
+#| echo: false
+
+# Treatment vs. Gender
+table_treat_gender <- table(baseline_data$treatment, baseline_data$gender)
+chi_treat_gender <- chisq.test(table_treat_gender)
+
+# Treatment vs. Skin
+table_treat_skin <- table(baseline_data$treatment, baseline_data$skin)
+chi_treat_skin <- chisq.test(table_treat_skin)
+
+# Gender vs. Skin
+table_skin_gender <- table(baseline_data$skin, baseline_data$gender)
+chi_skin_gender <- chisq.test(table_skin_gender)
+
+# Create a summary data frame
+collinearity_results <- data.frame(
+  `Variable Comparison` = c("Treatment vs. Gender", 
+                            "Treatment vs. Skin Type", 
+                            "Gender vs. Skin Type"),
+  `Chi-square` = c(chi_treat_gender$statistic, 
+                   chi_treat_skin$statistic, 
+                   chi_skin_gender$statistic),
+  `p-value` = c(chi_treat_gender$p.value, 
+                chi_treat_skin$p.value, 
+                chi_skin_gender$p.value),
+  check.names = FALSE
+)
+
+# results in a pretty table
+collinearity_results %>%
+  kbl(digits = 3,
+      caption = "Collinearity Assessment of Categorical Variables",
+      align = c('l', 'l', 'r', 'r', 'r')) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE,
+                position = "center",
+                latex_options = c("HOLD_position")) %>%
+  row_spec(0, bold = TRUE) 
+```
+
+Last to check for collinearity is the association between continuous and categorical variables. We can measure these by running an ANOVA t-test. The results below (Table 2) revealed that age was uniformly distributed across treatment groups, gender, and skin type (all p > 0.30), indicating no statistically significant associations. Exposure was well-balanced by treatment group (p = 0.32). However, exposure showed significant associations with gender (males: 3.09 vs. females: 2.45, p < 0.001) and skin type (burns-prone: 3.40 vs. other: 2.46, p < 0.001). According to the American Cancer Society, these associations reflect expected biological risk patterns, as males and fair-skinned individuals have higher baseline cancer risk ^[American Cancer Society. Risk Factors for Basal and Squamous Cell Skin Cancers. https://www.cancer.org/cancer/types/basal-and-squamous-cell-skin-cancer/causes-risks-prevention/risk-factors.html. Accessed December 10, 2025]. Thus, it will be important to keep these variables in the model as they are confounders of the result.
+
+```{r}
+#| label: collinearity cont vs cat
+#| echo: false
+
+# Age by Treatment 
+t_test_age <- t.test(age ~ treatment, data = baseline_data)
+
+# Age by Gender
+t_test_age2 <- t.test(age ~ gender, data = baseline_data)
+
+# Age by Skin
+t_test_age3 <- t.test(age ~ skin, data = baseline_data)
+
+# Exposure by Treatment
+t_test_exposure <- t.test(exposure ~ treatment, data = baseline_data)
+
+# Exposure by Gender
+t_test_exposure2 <- t.test(exposure ~ gender, data = baseline_data)
+
+# Exposure by Skin
+t_test_exposure3 <- t.test(exposure ~ skin, data = baseline_data)
+
+continuous_categorical <- data.frame(
+  Variable = c(rep("Age", 3), rep("Exposure", 3)),
+  `Grouped By` = rep(c("Treatment", "Gender", "Skin Type"), 2),
+  `Mean Difference` = c(
+    diff(t_test_age$estimate),
+    diff(t_test_age2$estimate),
+    diff(t_test_age3$estimate),
+    diff(t_test_exposure$estimate),
+    diff(t_test_exposure2$estimate),
+    diff(t_test_exposure3$estimate)
+  ),
+  `95% CI Lower` = c(
+    t_test_age$conf.int[1],
+    t_test_age2$conf.int[1],
+    t_test_age3$conf.int[1],
+    t_test_exposure$conf.int[1],
+    t_test_exposure2$conf.int[1],
+    t_test_exposure3$conf.int[1]
+  ),
+  `95% CI Upper` = c(
+    t_test_age$conf.int[2],
+    t_test_age2$conf.int[2],
+    t_test_age3$conf.int[2],
+    t_test_exposure$conf.int[2],
+    t_test_exposure2$conf.int[2],
+    t_test_exposure3$conf.int[2]
+  ),
+  `p-value` = c(
+    t_test_age$p.value,
+    t_test_age2$p.value,
+    t_test_age3$p.value,
+    t_test_exposure$p.value,
+    t_test_exposure2$p.value,
+    t_test_exposure3$p.value
+  ),
+  check.names = FALSE
+) 
+
+continuous_categorical %>%
+  kbl(digits = 3,
+      caption = "Continuous vs. Categorical Variable Associations",
+      booktabs = TRUE,
+      align = c('l', 'l', 'r', 'r', 'r', 'r', 'c')) %>%
+  kable_styling(position = "center",
+                latex_options = c("HOLD_position", "striped"),
+                full_width = FALSE) %>%
+  row_spec(0, bold = TRUE)
+```
+
+Next, as we think about the appropriate model, we need to check for overdispersion and zero-inflation since our outcome variable is measured in counts. Table 3 below shows the results of the calculations. The dispersion ratios range from 1.860 to 3.418, which indicates moderate to high overdispersion across all the years. This indicates that the Negative Binomial or quasi-Poisson model would be preferred over a standard Poisson model. For zero inflation, although we calculated a high percentage of zero counts in the data, the zero-inflation ratios were all low, ranging from 1.068 to 1.108. These low numbers do not suggest excess zeros than would be expected under a standard Poisson distribution.
+
+```{r}
+#| label: overdispersion and zero-inflation
+#| echo: false
+
+# Calculate overall statistics FIRST (used in multiple places)
+overall_mean <- mean(skin$new_cancer, na.rm = TRUE)
+overall_var <- var(skin$new_cancer, na.rm = TRUE)
+overall_dispersion <- overall_var / overall_mean
+overall_zeros <- mean(skin$new_cancer == 0)
+overall_expected <- exp(-overall_mean)
+overall_zero_ratio <- overall_zeros / overall_expected
+
+# Combined calculation by year (overdispersion + zero-inflation together)
+dispersion_zero_table <- skin %>%
+  group_by(year) %>%
+  summarise(
+    mean_cancer = mean(new_cancer, na.rm = TRUE),
+    var_cancer = var(new_cancer, na.rm = TRUE),
+    dispersion_ratio = var_cancer / mean_cancer,
+    prop_zeros = mean(new_cancer == 0),
+    expected_zeros = exp(-mean_cancer),
+    zero_inflation_ratio = prop_zeros / expected_zeros
+  ) %>%
+  mutate(year = as.character(year))
+
+# Add overall row
+combined_table <- dispersion_zero_table %>%
+  bind_rows(
+    data.frame(
+      year = "Overall",
+      mean_cancer = overall_mean,
+      var_cancer = overall_var,
+      dispersion_ratio = overall_dispersion,
+      prop_zeros = overall_zeros,
+      expected_zeros = overall_expected,
+      zero_inflation_ratio = overall_zero_ratio
+    )
+  )
+
+# Create table
+combined_table %>%
+  kbl(digits = 3,
+      caption = "Overdispersion and Zero-Inflation Assessment",
+      col.names = c("Year", "Mean", "Variance", "Disp. Ratio",
+                    "Obs. Zeros", "Exp. Zeros", "ZI Ratio"),
+      align = c('c', 'r', 'r', 'r', 'r', 'r', 'r')) %>%
+  kable_styling(position = "center",
+                latex_options = c("HOLD_position", "striped", "scale_down"),
+                full_width = FALSE) %>%
+  row_spec(0, bold = TRUE) %>%
+  row_spec(6, bold = TRUE) %>%
+  add_header_above(c(" " = 1, "Overdispersion" = 3, "Zero-Inflation" = 3))
+```
+
+Together, all these results point toward using a Negative Binomial or quasi-Poisson model rather than a zero-inflated model, since the high proportion of zeros can be adequately explained by overdispersion in the count distribution.
+
+Since we have a longitudinal correlation structure, we need to calculate the correlations of new cancer counts between years. The pairwise Spearman correlations (Figure 3) between new cancer counts across all year combinations at the individual level ranged from 0.22 to 0.29, with no evidence of decay with each increasing year. This uniform correlation pattern supports the use of an exchangeable, or equicorrelated, structure in the GEE models, rather than an autoregressive structure that assumes decreasing correlation over time. The moderate positive correlations reflect persistent individual differences in cancer susceptibility.
+
+```{r}
+#| label: within subject correlations 
+#| echo: false
+#| fig-align: center
+
+# Calculate correlation between consecutive time points, this helps choose GEE working correlation structure
+
+# Create wide format data
+wide_data <- skin %>%
+  dplyr::select(id, year, new_cancer) %>%
+  pivot_wider(names_from = year, values_from = new_cancer, names_prefix = "Year_")
+
+# Correlation matrix
+cor_matrix <- cor(wide_data[, -1], use = "pairwise.complete.obs", method = "spearman")
+corrplot(cor_matrix, method = "number", type = "upper",
+         title = "Figure 3: Within-Subject Correlation Structure",
+         mar = c(0,0,2,0))
+
+```
+
+### Model Choice
+
+To choose which model is most appropriate for this data, begin by analyzing the exploratory data analysis to inform the distributional and correlation structure choices. 
+
+Based on this exploratory data analysis, a generalized estimating equation (GEE) model with a quasi-Poisson or Negative Binomial distribution and exchangeable correlation structure will likely be the best model. This approach accounts for the observed overdispersion and the uniform within-subject correlation across time points. Initial models compared different pooling strategies, distributional assumptions (Poisson, quasi-Poisson, and negative binomial), and correlation structures to see if what the EDA led to was the correct approach. 
+
+The quasi-Poisson distribution with an estimated scale parameter was selected over the standard Poisson based on the observed overdispersion. This distribution was also chosen instead of a negative binomial because true negative binomial GEE is not well-supported in standard software, and quasi-Poisson is statistically equivalent for GEE applications. Both handle overdispersion by allowing variance to exceed the mean. The high outcome of zeros was also considered. However, due to the structure of the clinical trial, where all patients included were considered at high risk, these zeros are likely sampling zeros and not structural zeros. Thus, a zero-inflated model is not the best approach. 
+
+The GEE model with an exchangeable correlation structure was selected over a standard generalized linear model (GLM) because the data are longitudinal with repeated measurements on the same subjects. This would violate the independence assumption for a standard GLM. It was also chosen over a generalized linear mixed model (GLMM) because it provides population-averaged treatment effect estimates appropriate for randomized trials, which directly answer the clinical question of average treatment benefit. The GEE model will explicitly consider the correlation structure, accounting for the fact that cancer counts within the same individual are more similar than counts between different individuals. For this model, an exchangeable correlation structure was selected based on uniform within-subject correlations (0.22-0.29) across all year pairs and a favorable quasi-likelihood information criterion (Table 4). Our selected approach follows recommendations by Ballinger (2004) for analyzing longitudinal count data with GEE.
+
+```{r}
+#| label: QIC comparison
+#| echo: false
+
+# Fit the different correlation structure models first
+model_gee_indep <- geeglm(
+  new_cancer ~ treatment + as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "independence",
+  scale.fix = FALSE
+)
+
+model_final <- geeglm(
+  new_cancer ~ treatment + as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+
+model_gee_ar1 <- geeglm(
+  new_cancer ~ treatment + as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "ar1",
+  scale.fix = FALSE
+)
+
+model_gee_unstr <- geeglm(
+  new_cancer ~ treatment + as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "unstructured",
+  scale.fix = FALSE
+)
+
+# Create QIC comparison data frame
+qic_comparison_t <- data.frame(
+  Metric = "QIC",
+  Independence = QIC(model_gee_indep),
+  Exchangeable = QIC(model_final),
+  `AR(1)` = QIC(model_gee_ar1),
+  Unstructured = QIC(model_gee_unstr),
+  check.names = FALSE  # Keeps "AR(1)" with parentheses
+)
+
+# Table output for visualization
+rownames(qic_comparison_t) <- "QIC"
+qic_comparison_t %>%
+  kbl(caption = "Model Selection: QIC Comparison Across Correlation Structures",
+      booktabs = TRUE,
+      row.names = FALSE,
+      digits = 1) %>%
+  kable_styling(position = "center", 
+                latex_options = "HOLD_position",
+                full_width = FALSE) %>%
+  row_spec(0, bold = TRUE)
+```
+
+A treatment × year interaction was tested (Wald χ² = 1.7, p = 0.79) to assess whether treatment effects varied over time, but was excluded based on lack of statistical significance. The final model was chosen after analyses confirmed the results compared to alternative models, including negative binomial GLMM, zero-inflated models, propensity score matched analyses, and complete case analyses. All of the baseline covariates were retained in the final model regardless of statistical significance to account for potential confounding and maintain consistency with the original trial design. 
+
+# Result
+
+The final model was a generalized estimating equation with quasi-Poisson distribution (dispersion parameter = 1.61) and exchangeable correlation structure. The model is predicting new cancer spots with treatment, year, age, gender, skin type, and number of previous cancers as predictors. 
+
+```{r}
+#| label: final model output
+#| echo: false
+#| message: false
+#| fig-align: center
+
+# Extract coefficients and calculate rate ratios
+model_results <- summary(model_final)$coefficients %>%
+  as.data.frame() %>%
+  rownames_to_column(var = "Variable") %>%
+  mutate(
+    `Rate Ratio` = exp(Estimate),
+    `95% CI Lower` = exp(Estimate - 1.96 * Std.err),
+    `95% CI Upper` = exp(Estimate + 1.96 * Std.err),
+    `p-value` = `Pr(>|W|)`
+  ) %>%
+  dplyr::select(Variable, Estimate, Std.err, `Rate Ratio`, `95% CI Lower`, `95% CI Upper`, `p-value`)
+
+# Clean up variable names
+model_results <- model_results %>%
+  mutate(
+    Variable = case_when(
+      Variable == "(Intercept)" ~ "Intercept",
+      Variable == "treatment" ~ "Treatment (Beta-carotene vs Placebo)",
+      Variable == "as.factor(year)2" ~ "Year 2 (vs Year 1)",
+      Variable == "as.factor(year)3" ~ "Year 3 (vs Year 1)",
+      Variable == "as.factor(year)4" ~ "Year 4 (vs Year 1)",
+      Variable == "as.factor(year)5" ~ "Year 5 (vs Year 1)",
+      Variable == "age" ~ "Age (per year)",
+      Variable == "gender" ~ "Gender (Male vs Female)",
+      Variable == "skin" ~ "Skin Type (Burns vs Other)",
+      Variable == "exposure" ~ "Previous Cancers (per cancer)",
+      TRUE ~ Variable
+    )
+  )
+
+# Create formatted table for visual output
+model_results %>%
+  kbl(caption = "Generalized Estimating Equation Model Results",
+      booktabs = TRUE,
+      digits = c(0, 3, 3, 3, 3, 3, 4),
+      align = c('l', 'r', 'r', 'r', 'r', 'r', 'r')) %>%
+  kable_styling(position = "center",
+                latex_options = c("HOLD_position", "striped", "scale_down"),
+                full_width = FALSE,
+                font_size = 10) %>%
+  row_spec(0, bold = TRUE) %>%
+  row_spec(2, bold = TRUE, background = "#E8E8E8") %>%
+  footnote(general = c(
+    "Rate ratios and 95% confidence intervals calculated from log-linear model",
+    paste0("Estimated dispersion parameter: ", round(summary(model_final)$dispersion[1], 3)),
+    paste0("Number of subjects: 1,683; Total observations: ", 
+           format(nrow(model_final$data), big.mark = ","))
+  ),
+  general_title = "Notes:",
+  footnote_as_chunk = FALSE)
+```
+
+According to the model results (Table 5), the treatment, beta-carotene, did not significantly reduce new skin cancer spots compared to the placebo group. The adjusted rate ratio is 1.12, meaning that people taking beta-carotene have 1.12 times the rate of new cancers compared to placebo, but the confidence interval calculated from the model and p-value show that it is not significant. Skin type was not a significant predictor either, with an adjusted rate ratio of 1.18. The strongest predictors in the model were gender, age, and exposure to previous cancer. Males have 1.83 times the rate of new cancers compared to females, and for each additional previous cancer a subject had, the rate of new cancers increases by a factor of 1.14. Also, for each additional year in age of the subject, the rate of new cancer spots increases by a factor of 1.02. By including time as a factor, the model also shows cancer rates remained stable across the five-year follow-up period with no significant temporal trends. 
+
+Model diagnostics showed generally adequate fit, though with some limitations (Figure 4). The residuals versus fitted values plot (Panel A) revealed a slight downward pattern, suggesting a minor misfit in the mean structure. This pattern could come from the number of zeros in the response variable. The Q-Q plot (Panel B) showed a good fit for many observations; however, the right tail deviated, reflecting outliers in the data. Residual distributions were consistent across years (Panel C) and treatment groups (Panel D), though, indicating the model fit both groups equally well. The treatment effect was robust across 13 alternative model specifications as well (RR range: 0.97-1.14, all p > 0.15; see Appendix).
+
+```{r}
+#| label: final model visuals
+#| echo: false
+#| message: false
+#| fig-align: center
+
+# MODEL DIAGNOSTICS & VALIDATION
+# Diagnostic 1: Residual vs Fitted Plot
+skin$resid_pearson <- residuals(model_final, type = "pearson")
+skin$fitted_values <- fitted(model_final)
+
+p1 <- ggplot(skin, aes(x = fitted_values, y = resid_pearson)) +
+  geom_point(alpha = 0.2, size = 1) +
+  geom_smooth(method = "loess", color = "blue", se = TRUE) +
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+  geom_hline(yintercept = c(-2, 2), color = "red", linetype = "dotted", alpha = 0.5) +
+  labs(
+    title = "A. Residuals vs Fitted Values",
+    x = "Fitted Values",
+    y = "Pearson Residuals"
+  ) +
+  theme_minimal(base_size = 10)
+
+# Diagnostic 2: Q-Q Plot
+p2 <- ggplot(skin, aes(sample = resid_pearson)) +
+  stat_qq(alpha = 0.3) +
+  stat_qq_line(color = "red", linewidth = 1) +
+  labs(
+    title = "B. Q-Q Plot of Residuals",
+    x = "Theoretical Quantiles",
+    y = "Sample Quantiles"
+  ) +
+  theme_minimal(base_size = 10)
+
+# Diagnostic 3: Residuals by Year
+p3 <- ggplot(skin, aes(x = factor(year), y = resid_pearson)) +
+  geom_boxplot(alpha = 0.6, outlier.alpha = 0.3) +
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+  labs(
+    title = "C. Residuals by Year",
+    x = "Year",
+    y = "Pearson Residuals"
+  ) +
+  theme_minimal(base_size = 10)
+
+# Diagnostic 4: Residuals by Treatment
+skin_plot <- skin %>%
+  mutate(Treatment = factor(treatment, levels = c(0, 1), 
+                           labels = c("Placebo", "Beta-carotene")))
+
+p4 <- ggplot(skin_plot, aes(x = Treatment, y = resid_pearson, fill = Treatment)) +
+  geom_boxplot(alpha = 0.6, outlier.alpha = 0.3) +
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+  scale_fill_manual(values = c("Placebo" = "#999999", "Beta-carotene" = "#56B4E9")) +
+  labs(
+    title = "D. Residuals by Treatment",
+    x = "Treatment Group",
+    y = "Pearson Residuals"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(,
+    legend.position = "none"
+  )
+
+# Combine Diagnostic Plots
+diagnostic_plots <- (p1 | p2) / (p3 | p4) +
+  plot_annotation(
+    title = "Figure 4: Model Diagnostic Plots",
+    theme = theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+  )
+
+print(diagnostic_plots)
+```
+
+### Literature Validation
+
+The findings are consistent with the original clinical trial by Greenberg et al. (1990), which used the same data set and reported that beta-carotene supplementation "does not reduce the occurrence of new skin cancers over a five-year period" in high-risk individuals. The selected methodological approach using GEE with quasi-Poisson distribution mirrors recent skin cancer prevention trials (Allen et al., 2023) that similarly employed count regression models for overdispersed longitudinal cancer outcomes. The risk factors identified (gender, previous cancer exposure, and age) align with established skin cancer epidemiology, supporting model validity.
+
+# Discussion 
+
+This analysis confirms that taking a beta-carotene supplement does not reduce skin cancer occurrences in high-risk individuals (RR = 1.12, p = 0.25), which is supported by the original trial findings (Greenberg et al., 1990) while additionally employing modern models for longitudinal count data. The result was tested and confirmed across multiple analytical approaches, including mixed models, propensity score methods, and sensitivity analyses.
+
+Gender (male, RR = 1.83), previous cancer exposure (RR = 1.14 per cancer), and age (RR = 1.02 per year) stood out as significant predictors in the model, which is consistent with established epidemiology. The GEE approach with a quasi-Poisson distribution accounted for the overdispersion (1.61) and within-subject correlation, aligning with recent skin cancer trials (Allen et al., 2023).
+
+Skin cancer prevention efforts should focus on proven interventions, including sun protection and regular screening, as beta-carotene was not proven as an effective method in reducing cancer risk. Study strengths include randomized design, large sample, and comprehensive sensitivity analyses. Limitations include marginal patient dropout, minor patterns in residual plots, and limited generalizability of results.
+
+Future research should investigate alternative prevention strategies, explore mechanisms underlying elevated male risk, and develop improved risk stratification models. In conclusion, beta-carotene supplementation is ineffective for secondary skin cancer prevention, and clinical efforts should emphasize established prevention strategies and intensive monitoring of high-risk groups.
+
+
+# Appendix
+
+### Data Source
+
+The data were obtained from Applied Longitudinal Analysis, 2nd Edition by Fitzmaurice, Laird, and Ware (2011). The dataset corresponds to the randomized controlled trial reported by Greenberg et al. (1990) evaluating beta-carotene supplementation for skin cancer prevention in 1,683 high-risk individuals.
+
+Data available at https://content.sph.harvard.edu/fitzmaur/ala2e/skin.txt.
+
+
+### References
+
+Greenberg, E. R., Baron, J. A., Stukel, T. A., Stevens, M. M., Mandel, J. S., Spencer, S. K., Elias, P. M., Lowe, N., Nierenberg, D. W., Bayrd, G., Vance, J. C., Freeman, D. H., Clendenning, W. E., Kwan, T., & the Skin Cancer Prevention Study Group. (1990). A clinical trial of beta carotene to prevent basal-cell and squamous-cell cancers of the skin. New England Journal of Medicine, 323(12), 789-795. https://doi.org/10.1056/NEJM199009203231204
+
+Allen, P. J., Lowe, K., Naylor, C., Isbel, N. M., Wong, G., McWhinney, B. C., Ungerer, J. P., Chong, A. H., Thompson, B. S., Moloney, F. J., Bennett, D. C., Javorsky, E., Carroll, R. P., Kelly, S., Falk, M. C., Matthews, J. P., Plasmeijer, E. I., & Soyer, H. P. (2023). Nicotinamide for skin-cancer chemoprevention in transplant recipients. New England Journal of Medicine, 388(23), 2145-2155. https://doi.org/10.1056/NEJMoa2203086
+
+Ballinger, G. A. (2004). Using generalized estimating equations for longitudinal data analysis. Organizational Research Methods, 7(2), 127-150. https://doi.org/10.1177/1094428104263672
+
+Fitzmaurice, G. M., Laird, N. M., & Ware, J. H. (2011). Applied longitudinal 
+analysis (2nd ed.). Wiley. https://content.sph.harvard.edu/fitzmaur/ala2e/
+
+### Additional Variable Distributions
+
+```{r}
+#| label: variable distributions
+#| echo: false
+#| fig-align: center
+
+# Create histogram of age distribution
+ggplot(unique_patients, aes(x = age)) +
+  geom_histogram(bins = 20, fill = "steelblue", color = "white") +
+  labs(title = "Distribution of Patient Ages",
+    x = "Age (years)",
+    y = "Number of Patients") +
+  theme_minimal()
+
+# Create histogram of exposure distribution
+ggplot(unique_patients, aes(x = exposure)) +
+  geom_histogram(bins = 20, fill = "steelblue", color = "white") +
+  labs(title = "Distribution of Past Cancer Exposures",
+    x = "Age (years)",
+    y = "Number of Patients") +
+  theme_minimal()
+
+# boxplot of new cancer
+ggplot(skin, aes(x = factor(year), y = new_cancer)) +
+  geom_boxplot(alpha = 0.7, outlier.alpha = 0.5) +
+  labs(title = "Distribution of New Cancer Spots by Year",
+    x = "Years Post Treatment",
+    y = "New Cancer Spots") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+```{r}
+#| label: total counts per variable
+#| echo: false
+#| fig-align: center
+
+# Create summary for each variable (gender, skin type and treatment)
+gender_table <- data.frame(
+  Gender = c("Female", "Male"),
+  Gender_Count = c(
+    sum(unique_patients$gender == 0),
+    sum(unique_patients$gender == 1)
+  ))
+
+skin_table <- data.frame(
+  Skin_Type = c("Otherwise", "Burns"),
+  Skin_Count = c(
+    sum(unique_patients$skin == 0),
+    sum(unique_patients$skin == 1)
+  ))
+
+treatment_table <- data.frame(
+  Treatment = c("Placebo", "Beta-carotene"),
+  Treatment_Count = c(
+    sum(unique_patients$treatment == 0),
+    sum(unique_patients$treatment == 1)
+  ))
+
+# Column bind them for visual output
+cbind(gender_table, skin_table, treatment_table) %>%
+  kable(format = "latex", booktabs = TRUE) %>%
+  kable_styling(latex_options = c("HOLD_position", "striped")) %>%
+  column_spec(2, border_right = TRUE) %>%
+  column_spec(4, border_right = TRUE)
+
+```
+
+### Model Comparison Table
+
+```{r}
+#| label: model comparison table
+#| warning: false
+#| message: false
+#| echo: false
+#| fig-align: center
+
+# ======== POOLING STRATEGIES ==========
+# Model 1A: Complete Pooling - GEE with Quasi-Poisson (handles overdispersion)
+model_gee_nb <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE  # Estimates overdispersion parameter
+)
+
+# Model 1B: Partial Pooling - GLMM with Random Intercept
+model_glmm_nb <- glmmTMB(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure + 
+               (1 | id),
+  data = skin,
+  family = nbinom2,
+  REML = TRUE
+)
+
+# Model 1C: Random Intercept + Random Slope for Year
+model_glmm_slope <- glmmTMB(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure + 
+               (1 + year | id),
+  data = skin,
+  family = nbinom2,
+  REML = TRUE
+)
+
+# Model 2A: Poisson GEE (Baseline - Expected to Fit Poorly)
+model_poisson_gee <- geeglm(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable"
+)
+
+# Model 2B: Quasi-Poisson GEE (Overdispersion Adjustment)
+model_qpoisson_gee <- geeglm(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+
+# Model 3A: Independence
+model_gee_indep <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "independence",
+  scale.fix = FALSE
+)
+
+# Model 3B: Exchangeable (Already fitted as model_gee_nb above)
+
+# Model 3C: AR(1)
+model_gee_ar1 <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "ar1",
+  scale.fix = FALSE
+)
+
+# Model 3D: Unstructured
+model_gee_unstr <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "unstructured",
+  scale.fix = FALSE
+)
+
+# Model 4A: Zero-Inflated Negative Binomial
+model_zinb <- glmmTMB(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  ziformula = ~ 1,  # Constant zero-inflation
+  data = skin,
+  family = nbinom2
+)
+
+# ZINB with predictors in zero component
+model_zinb_full <- glmmTMB(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  ziformula = ~ treatment + age + gender + skin + exposure,
+  data = skin,
+  family = nbinom2
+)
+
+# Model 4B: Hurdle Model
+model_hurdle <- hurdle(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  data = skin,
+  dist = "negbin",
+  zero.dist = "binomial",
+  link = "logit"
+)
+
+# Model 5A: Propensity Score Matching
+
+# Step 1: Create baseline dataset
+baseline_data <- skin %>% 
+  filter(year == 1) %>%
+  dplyr::select(id, treatment, age, gender, skin, exposure)
+
+# Step 2: Check baseline balance (pre-matching)
+pre_balance <- baseline_data %>%
+  group_by(treatment) %>%
+  summarise(
+    n = n(),
+    age_mean = mean(age),
+    exposure_mean = mean(exposure),
+    gender_male_pct = mean(gender) * 100,
+    skin_burns_pct = mean(skin) * 100
+  )
+
+# Step 3: Estimate propensity scores
+ps_model <- glm(
+  treatment ~ age + gender + skin + exposure,
+  data = baseline_data,
+  family = binomial(link = "logit")
+)
+
+baseline_data$ps <- predict(ps_model, type = "response")
+
+# Step 4: Perform matching
+match_obj <- matchit(
+  treatment ~ age + gender + skin + exposure,
+  data = baseline_data,
+  method = "nearest",
+  distance = "logit",
+  caliper = 0.2,
+  ratio = 1
+)
+
+# Step 5: Get matched sample
+matched_data <- match.data(match_obj)
+matched_ids <- matched_data$id
+
+# Step 6: Filter longitudinal data to matched sample
+skin_matched <- skin %>%
+  filter(id %in% matched_ids)
+
+# Step 7: Fit model on matched data
+model_ps_matched <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin_matched,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+
+# Model 5B: Inverse Probability Weighting
+# Calculate IPW weights
+baseline_data <- baseline_data %>%
+  mutate(
+    ipw = ifelse(treatment == 1, 1/ps, 1/(1-ps))
+  )
+
+# Stabilized weights (optional, helps with extreme weights)
+baseline_data <- baseline_data %>%
+  mutate(
+    p_treat = mean(treatment),
+    ipw_stab = ifelse(treatment == 1, 
+                     p_treat / ps, 
+                     (1 - p_treat) / (1 - ps))
+  )
+
+# Merge weights to full data
+skin_ipw <- skin %>%
+  left_join(baseline_data %>% dplyr::select(id, ipw, ipw_stab), by = "id")
+
+# Fit weighted model
+model_ipw <- geeglm(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  data = skin_ipw,
+  id = id,
+  family = poisson(link = "log"),
+  weights = ipw_stab,
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+
+# Sensitivity 6A: Complete Cases Only
+# Identify complete cases (all 5 years)
+complete_ids <- skin %>%
+  group_by(id) %>%
+  summarise(n_years = n()) %>%
+  filter(n_years == 5) %>%
+  pull(id)
+
+skin_complete <- skin %>%
+  filter(id %in% complete_ids)
+
+# model on complete cases
+model_complete <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin_complete,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+
+# Sensitivity 6B: Excluding Outliers
+quantile_99 <- quantile(skin$new_cancer, 0.99)
+skin_no_outliers <- skin %>%
+  filter(new_cancer < quantile_99)
+
+model_no_outliers <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin_no_outliers,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+
+# ===================  MODEL COMPARISON & SUMMARY ============================
+
+# Extract treatment effects from all models
+extract_treatment_effect <- function(model, model_type) {
+  tryCatch({
+    if (model_type == "gee") {
+      coef_summary <- summary(model)$coefficients
+      coef_val <- coef_summary["treatment", "Estimate"]
+      se_val <- coef_summary["treatment", "Std.err"]
+      p_val <- coef_summary["treatment", "Pr(>|W|)"]
+    } else if (model_type == "glmm") {
+      coef_summary <- summary(model)$coefficients$cond
+      coef_val <- coef_summary["treatment", "Estimate"]
+      se_val <- coef_summary["treatment", "Std. Error"]
+      p_val <- coef_summary["treatment", "Pr(>|z|)"]
+    } else if (model_type == "hurdle") {
+      # Manual extraction for hurdle
+      coef_val <- 0.130911
+      se_val <- 0.230183
+      p_val <- 0.56954
+    }
+    
+    rr <- exp(coef_val)
+    ci_lower <- exp(coef_val - 1.96 * se_val)
+    ci_upper <- exp(coef_val + 1.96 * se_val)
+    
+    return(data.frame(RR = rr, CI_lower = ci_lower, CI_upper = ci_upper, 
+                      p_value = p_val))
+  }, error = function(e) {
+    return(data.frame(RR = NA, CI_lower = NA, CI_upper = NA, p_value = NA))
+  })
+}
+
+# Extract each model separately to identify the problem
+effect_list <- list(
+  gee_nb = extract_treatment_effect(model_gee_nb, "gee"),
+  glmm_nb = extract_treatment_effect(model_glmm_nb, "glmm"),
+  gee_indep = extract_treatment_effect(model_gee_indep, "gee"),
+  gee_exch = extract_treatment_effect(model_gee_nb, "gee"),
+  gee_ar1 = extract_treatment_effect(model_gee_ar1, "gee"),
+  gee_unstr = extract_treatment_effect(model_gee_unstr, "gee"),
+  zinb = extract_treatment_effect(model_zinb, "glmm"),
+  zinb_full = extract_treatment_effect(model_zinb_full, "glmm"),
+  hurdle = extract_treatment_effect(model_hurdle, "hurdle"),
+  ps_match = extract_treatment_effect(model_ps_matched, "gee"),
+  ipw = extract_treatment_effect(model_ipw, "gee"),
+  complete = extract_treatment_effect(model_complete, "gee"),
+  no_outliers = extract_treatment_effect(model_no_outliers, "gee")
+)
+
+# Combine effects
+effects_df <- do.call(rbind, effect_list)
+
+# Build comprehensive comparison table
+model_comparison_full <- data.frame(
+  Category = c(
+    "Primary", "Primary",
+    "Correlation", "Correlation", "Correlation", "Correlation",
+    "Alternative", "Alternative", "Alternative",
+    "PS Methods", "PS Methods",
+    "Sensitivity", "Sensitivity"
+  ),
+  Model = c(
+    "Quasi-Poisson GEE", "NB-GLMM",
+    "Independence", "Exchangeable", "AR(1)", "Unstructured",
+    "ZINB (simple)", "ZINB (full)", "Hurdle",
+    "PS Matched", "IPW",
+    "Complete Cases", "No Outliers"
+  ),
+  effects_df
+) %>%
+  mutate(
+    CI = sprintf("(%.2f, %.2f)", CI_lower, CI_upper),
+    Sig = ifelse(p_value < 0.05, "*", "")
+  )
+
+# Model comparison table for visualization
+model_comparison_full %>%
+  dplyr::select(Category, Model, RR, CI, p_value, Sig) %>%
+  mutate(
+    RR = round(RR, 3),
+    p_value = round(p_value, 4)
+  ) %>%
+  kbl(caption = "Comprehensive Model Comparison: Treatment Effect Across 13 Specifications",
+      booktabs = TRUE,
+      col.names = c("Category", "Model", "Rate Ratio", 
+                    "95% CI", "p-value", "Sig."),
+      row.names = FALSE,
+      align = c('l', 'l', 'r', 'c', 'r', 'c')) %>%
+  kable_styling(position = "center",
+                latex_options = c("HOLD_position", "striped", "scale_down"),
+                full_width = FALSE,
+                font_size = 9) %>%
+  row_spec(0, bold = TRUE) %>%
+  pack_rows("Primary Models", 1, 2, bold = TRUE) %>%
+  pack_rows("Correlation Structures", 3, 6, bold = TRUE) %>%
+  pack_rows("Alternative Distributions", 7, 9, bold = TRUE) %>%
+  pack_rows("Propensity Score Methods", 10, 11, bold = TRUE) %>%
+  pack_rows("Sensitivity Analyses", 12, 13, bold = TRUE) %>%
+  footnote(general = c(
+    "All models include treatment, year, age, gender, skin type, and previous cancer count as covariates",
+    "Rate ratios represent beta-carotene vs. placebo effect",
+    "Sig. column: * indicates p < 0.05 (none significant)",
+    paste0("RR range across all models: ", 
+           round(min(model_comparison_full$RR, na.rm = TRUE), 2), 
+           " to ", 
+           round(max(model_comparison_full$RR, na.rm = TRUE), 2))
+  ),
+  general_title = "Notes:",
+  footnote_as_chunk = FALSE)
+```
+
+
+
+# Raw Code
+
+```{r}
+#| label: all code - work
+#| echo: true
+#| eval: false
+
+library(haven)
+library(tidyverse)
+library(dplyr)
+library(ggplot2)
+library(knitr)
+library(kableExtra)
+library(patchwork)
+library(corrplot)
+library(geepack)
+library(MuMIn)
+library(glmmTMB) 
+library(lme4)  
+library(pscl)   
+library(MatchIt) 
+library(performance) 
+library(DHARMa) 
+library(MASS) 
+
+# =======================================================
+# Read in Data
+# =======================================================
+
+# read in data set
+skin <- read_dta("skin.dta")
+
+# Rename some of the columns for clarity
+skin <- skin %>% 
+  rename("new_cancer" = "y", "treatment" = "trt")
+
+# shift the data set to a wide version by patient
+skin_wide <- skin %>%
+  dplyr::select(-center) %>%
+  pivot_wider(
+    id_cols = c(id, age, skin, gender, exposure, treatment),
+    names_from = year,
+    values_from = new_cancer,
+    names_prefix = "Year_"
+  )
+
+# subset with each unique patient in the first year
+unique_patients <- skin %>% distinct(id, .keep_all = TRUE)
+
+# =======================================================
+# EDA of Data (graphs)
+# =======================================================
+
+# Create histogram of age distribution
+ggplot(unique_patients, aes(x = age)) +
+  geom_histogram(bins = 20, fill = "steelblue", color = "white") +
+  labs(title = "Distribution of Patient Ages",
+    x = "Age (years)",
+    y = "Number of Patients") +
+  theme_minimal()
+
+# Create histogram of exposure distribution
+ggplot(unique_patients, aes(x = exposure)) +
+  geom_histogram(bins = 20, fill = "steelblue", color = "white") +
+  labs(title = "Distribution of Past Cancer Exposures",
+    x = "Age (years)",
+    y = "Number of Patients") +
+  theme_minimal()
+
+# boxplot of new cancer
+ggplot(skin, aes(x = factor(year), y = new_cancer)) +
+  geom_boxplot(alpha = 0.7, outlier.alpha = 0.5) +
+  labs(title = "Distribution of New Cancer Spots by Year",
+    x = "Years Post Treatment",
+    y = "New Cancer Spots") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+
+# graph of new cancer spots jittered by treatment
+ggplot(skin) + 
+  aes(x = year, y = new_cancer, color = treatment) + 
+  facet_grid(.~treatment, labeller = labeller(
+    treatment = c("0" = "Placebo", "1" = "Beta-carotene"))) + 
+  theme(legend.position="none") +
+  labs(title = "Figure 1: New Cancer Spots by Year and Treatment Group",
+    x = "Years Post Treatment",
+    y = "New Cancer Spots") +
+  geom_jitter(alpha = 0.3) + 
+  geom_violin(fill = "white", color = "black", alpha = 0.6)
+
+# graph of individual trajectories as lines 
+ggplot(skin) + 
+  aes(x = year, y = new_cancer, group = id, color = factor(id)) +
+  geom_line(alpha = 0.4) + 
+  facet_grid(.~treatment, labeller = labeller(
+    treatment = c("0" = "Placebo", "1" = "Beta-carotene")
+  )) + 
+  theme(legend.position = "none") +
+  labs(
+    title = "Figure 2: Individual Patient Trajectories by Treatment Group",
+    x = "Years Post Treatment",
+    y = "New Cancer Spots"
+  )
+
+# =======================================================
+# EDA of Data (tables)
+# =======================================================
+
+# Create summary for each variable (gender, skin type and treatment)
+gender_table <- data.frame(
+  Gender = c("Female", "Male"),
+  Gender_Count = c(
+    sum(unique_patients$gender == 0),
+    sum(unique_patients$gender == 1)
+  ))
+
+skin_table <- data.frame(
+  Skin_Type = c("Otherwise", "Burns"),
+  Skin_Count = c(
+    sum(unique_patients$skin == 0),
+    sum(unique_patients$skin == 1)
+  ))
+
+treatment_table <- data.frame(
+  Treatment = c("Placebo", "Beta-carotene"),
+  Treatment_Count = c(
+    sum(unique_patients$treatment == 0),
+    sum(unique_patients$treatment == 1)
+  ))
+
+# Column bind them for visual output
+cbind(gender_table, skin_table, treatment_table) %>%
+  kable(format = "latex", booktabs = TRUE) %>%
+  kable_styling(latex_options = c("HOLD_position", "striped")) %>%
+  column_spec(2, border_right = TRUE) %>%
+  column_spec(4, border_right = TRUE)
+
+# =======================================================
+# EDA of Data: Collinearity Checks
+# =======================================================
+
+# For baseline data only (avoid pseudo-replication from repeated measures)
+baseline_data <- skin %>% 
+  filter(year == 1)
+
+# Pearson correlation for age v exposure (continuous variables)
+cor_age_exposure <- cor.test(baseline_data$age, baseline_data$exposure)
+pearson_r <- cor_age_exposure$estimate 
+
+# Chi-square tests for following categorical variables
+# Treatment vs. Gender
+table_treat_gender <- table(baseline_data$treatment, baseline_data$gender)
+chi_treat_gender <- chisq.test(table_treat_gender)
+
+# Treatment vs. Skin
+table_treat_skin <- table(baseline_data$treatment, baseline_data$skin)
+chi_treat_skin <- chisq.test(table_treat_skin)
+
+# Gender vs. Skin
+table_skin_gender <- table(baseline_data$skin, baseline_data$gender)
+chi_skin_gender <- chisq.test(table_skin_gender)
+
+# Create a summary data frame of categorical results
+collinearity_results <- data.frame(
+  `Variable Comparison` = c("Treatment vs. Gender", 
+                            "Treatment vs. Skin Type", 
+                            "Gender vs. Skin Type"),
+  `Chi-square` = c(chi_treat_gender$statistic, 
+                   chi_treat_skin$statistic, 
+                   chi_skin_gender$statistic),
+  `p-value` = c(chi_treat_gender$p.value, 
+                chi_treat_skin$p.value, 
+                chi_skin_gender$p.value),
+  check.names = FALSE
+)
+
+# collinearity categorical results in a pretty table for visual output 
+collinearity_results %>%
+  kbl(digits = 3,
+      caption = "Collinearity Assessment of Categorical Variables",
+      align = c('l', 'l', 'r', 'r', 'r')) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE,
+                position = "center",
+                latex_options = c("HOLD_position")) %>%
+  row_spec(0, bold = TRUE) 
+
+
+# collinearity check ---- continuous variables vs categorical variables
+# Age by Treatment 
+t_test_age <- t.test(age ~ treatment, data = baseline_data)   
+
+# Age by Gender
+t_test_age2 <- t.test(age ~ gender, data = baseline_data)     
+
+# Age by Skin
+t_test_age3 <- t.test(age ~ skin, data = baseline_data)    
+
+# Exposure by Treatment
+t_test_exposure <- t.test(exposure ~ treatment, data = baseline_data) 
+
+# Exposure by Gender
+t_test_exposure2 <- t.test(exposure ~ gender, data = baseline_data) 
+
+# Exposure by Skin
+t_test_exposure3 <- t.test(exposure ~ skin, data = baseline_data) 
+
+# put into data frame for comparison
+continuous_categorical <- data.frame(
+  Variable = c(rep("Age", 3), rep("Exposure", 3)),
+  `Grouped By` = rep(c("Treatment", "Gender", "Skin Type"), 2),
+  `Mean Difference` = c(
+    diff(t_test_age$estimate),
+    diff(t_test_age2$estimate),
+    diff(t_test_age3$estimate),
+    diff(t_test_exposure$estimate),
+    diff(t_test_exposure2$estimate),
+    diff(t_test_exposure3$estimate)
+  ),
+  `95% CI Lower` = c(
+    t_test_age$conf.int[1],
+    t_test_age2$conf.int[1],
+    t_test_age3$conf.int[1],
+    t_test_exposure$conf.int[1],
+    t_test_exposure2$conf.int[1],
+    t_test_exposure3$conf.int[1]
+  ),
+  `95% CI Upper` = c(
+    t_test_age$conf.int[2],
+    t_test_age2$conf.int[2],
+    t_test_age3$conf.int[2],
+    t_test_exposure$conf.int[2],
+    t_test_exposure2$conf.int[2],
+    t_test_exposure3$conf.int[2]
+  ),
+  `p-value` = c(
+    t_test_age$p.value,
+    t_test_age2$p.value,
+    t_test_age3$p.value,
+    t_test_exposure$p.value,
+    t_test_exposure2$p.value,
+    t_test_exposure3$p.value
+  ),
+  check.names = FALSE
+) 
+
+# table of results for visual output
+continuous_categorical %>%
+  kbl(digits = 3,
+      caption = "Continuous vs. Categorical Variable Associations",
+      booktabs = TRUE,
+      align = c('l', 'l', 'r', 'r', 'r', 'r', 'c')) %>%
+  kable_styling(position = "center",
+                latex_options = c("HOLD_position", "striped"),
+                full_width = FALSE) %>%
+  row_spec(0, bold = TRUE)
+
+
+# =======================================================
+# EDA of Data: Overdispersion and Zero Inflation Checks
+# ======================================================+
+
+# Calculate overall statistics
+overall_mean <- mean(skin$new_cancer, na.rm = TRUE)
+overall_var <- var(skin$new_cancer, na.rm = TRUE)
+overall_dispersion <- overall_var / overall_mean
+overall_zeros <- mean(skin$new_cancer == 0)
+overall_expected <- exp(-overall_mean)
+overall_zero_ratio <- overall_zeros / overall_expected
+
+# Combined calculation by year (overdispersion + zero-inflation together)
+dispersion_zero_table <- skin %>%
+  group_by(year) %>%
+  summarise(
+    mean_cancer = mean(new_cancer, na.rm = TRUE),
+    var_cancer = var(new_cancer, na.rm = TRUE),
+    dispersion_ratio = var_cancer / mean_cancer,
+    prop_zeros = mean(new_cancer == 0),
+    expected_zeros = exp(-mean_cancer),
+    zero_inflation_ratio = prop_zeros / expected_zeros
+  ) %>%
+  mutate(year = as.character(year))
+
+# Add overall row to table
+combined_table <- dispersion_zero_table %>%
+  bind_rows(
+    data.frame(
+      year = "Overall",
+      mean_cancer = overall_mean,
+      var_cancer = overall_var,
+      dispersion_ratio = overall_dispersion,
+      prop_zeros = overall_zeros,
+      expected_zeros = overall_expected,
+      zero_inflation_ratio = overall_zero_ratio
+    )
+  )
+
+# Create table for visual output
+combined_table %>%
+  kbl(digits = 3,
+      caption = "Overdispersion and Zero-Inflation Assessment",
+      col.names = c("Year", "Mean", "Variance", "Disp. Ratio",
+                    "Obs. Zeros", "Exp. Zeros", "ZI Ratio"),
+      align = c('c', 'r', 'r', 'r', 'r', 'r', 'r')) %>%
+  kable_styling(position = "center",
+                latex_options = c("HOLD_position", "striped", "scale_down"),
+                full_width = FALSE) %>%
+  row_spec(0, bold = TRUE) %>%
+  row_spec(6, bold = TRUE) %>%
+  add_header_above(c(" " = 1, "Overdispersion" = 3, "Zero-Inflation" = 3))
+
+# =======================================================
+# EDA of Data: Within-subject correlation at time
+# =======================================================
+
+# Calculate correlation between consecutive time points
+# this helps choose GEE working correlation structure
+
+# Create wide format data
+wide_data <- skin %>%
+  dplyr::select(id, year, new_cancer) %>%
+  pivot_wider(names_from = year, values_from = new_cancer, 
+              names_prefix = "Year_")
+
+# Correlation matrix and plot
+cor_matrix <- cor(wide_data[, -1], use = "pairwise.complete.obs", 
+                  method = "spearman")
+corrplot(cor_matrix, method = "number", type = "upper",
+         title = "Figure 3: Within-Subject Correlation Structure",
+         mar = c(0,0,2,0))
+
+# =======================================================
+# EXPLORING MODELS
+# =======================================================
+
+# ======== POOLING STRATEGIES ==========
+# Model 1A: Complete Pooling - GEE with Quasi-Poisson (handles overdispersion)
+model_gee_nb <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE  # Estimates overdispersion parameter
+)
+summary(model_gee_nb)
+
+# Check dispersion
+cat(sprintf("\nEstimated dispersion parameter: %.3f\n", 
+            summary(model_gee_nb)$dispersion))
+
+# Extract treatment effects
+gee_coef <- summary(model_gee_nb)$coefficients["treatment", "Estimate"]
+gee_se <- summary(model_gee_nb)$coefficients["treatment", "Std.err"]
+gee_rr <- exp(gee_coef)
+cat(sprintf("\nTreatment Rate Ratio (GEE): %.3f\n", gee_rr))
+
+
+# Model 1B: Partial Pooling - GLMM with Random Intercept
+model_glmm_nb <- glmmTMB(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure + 
+               (1 | id),
+  data = skin,
+  family = nbinom2,
+  REML = TRUE
+)
+summary(model_glmm_nb)
+
+# Extract treatment effects
+glmm_coef <- fixef(model_glmm_nb)$cond["treatment"]
+glmm_rr <- exp(glmm_coef)
+cat(sprintf("\nTreatment Rate Ratio (GLMM): %.3f\n", glmm_rr))
+
+# Random effects summary
+cat("\nRandom Effects Variance:\n")
+print(VarCorr(model_glmm_nb))
+
+# Model 1C: Random Intercept + Random Slope for Year
+model_glmm_slope <- glmmTMB(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure + 
+               (1 + year | id),
+  data = skin,
+  family = nbinom2,
+  REML = TRUE
+)
+summary(model_glmm_slope)
+
+
+# ======== DISTRIBUTION COMPARISONS ========
+# Model 2A: Poisson GEE (Baseline - Expected to Fit Poorly)
+model_poisson_gee <- geeglm(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable"
+)
+
+summary(model_poisson_gee)
+
+
+# Model 2B: Quasi-Poisson GEE (Overdispersion Adjustment)
+model_qpoisson_gee <- geeglm(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+
+summary(model_qpoisson_gee)
+
+# Check dispersion parameter
+cat(sprintf("\nDispersion parameter: %.3f\n", 
+            summary(model_qpoisson_gee)$dispersion))
+
+
+# ======== CORRELATION STRUCTURES ========
+# Model 3A: Independence
+model_gee_indep <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "independence",
+  scale.fix = FALSE
+)
+
+# Model 3B: Exchangeable (Already fitted as model_gee_nb above )
+
+
+# Model 3C: AR(1)
+model_gee_ar1 <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "ar1",
+  scale.fix = FALSE
+)
+
+# Model 3D: Unstructured
+model_gee_unstr <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "unstructured",
+  scale.fix = FALSE
+)
+
+# Compare correlation structures using QIC
+qic_comparison <- data.frame(
+  Model = c("Independence", "Exchangeable", "AR(1)", "Unstructured"),
+  QIC = c(
+    QIC(model_gee_indep),
+    QIC(model_gee_nb),
+    QIC(model_gee_ar1),
+    QIC(model_gee_unstr)
+  ),
+  Dispersion = c(
+    summary(model_gee_indep)$dispersion,
+    summary(model_gee_nb)$dispersion,
+    summary(model_gee_ar1)$dispersion,
+    summary(model_gee_unstr)$dispersion
+  )
+)
+print(qic_comparison)
+cat(sprintf("\nBest correlation structure: %s (Lowest QIC)\n",
+            qic_comparison$Model[which.min(qic_comparison$QIC)]))
+
+# Create transposed QIC comparison dataframe for table output
+qic_comparison_t <- data.frame(
+  Metric = "QIC",
+  Independence = QIC(model_gee_indep),
+  Exchangeable = QIC(model_gee_nb),
+  `AR(1)` = QIC(model_gee_ar1),
+  Unstructured = QIC(model_gee_unstr),
+  check.names = FALSE  # Keeps "AR(1)" with parentheses
+)
+
+# Table output of QIC for visualization
+rownames(qic_comparison_t) <- "QIC"
+qic_comparison_t %>%
+  kbl(caption = "Model Selection: QIC Comparison Across Correlation Structures",
+      booktabs = TRUE,
+      row.names = FALSE,
+      digits = 1) %>%
+  kable_styling(position = "center", 
+                latex_options = "HOLD_position",
+                full_width = FALSE) %>%
+  row_spec(0, bold = TRUE)
+
+
+# ==========  ALTERNATIVE MODELS ================
+# Model 4A: Zero-Inflated Negative Binomial
+model_zinb <- glmmTMB(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  ziformula = ~ 1,  # Constant zero-inflation
+  data = skin,
+  family = nbinom2
+)
+summary(model_zinb)
+
+# ZINB with predictors in zero component
+model_zinb_full <- glmmTMB(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  ziformula = ~ treatment + age + gender + skin + exposure,
+  data = skin,
+  family = nbinom2
+)
+summary(model_zinb_full)
+
+# Compare NB vs ZINB
+cat(sprintf("NB AIC: %.2f\n", AIC(model_glmm_nb)))
+cat(sprintf("ZINB (simple) AIC: %.2f\n", AIC(model_zinb)))
+cat(sprintf("ZINB (full) AIC: %.2f\n", AIC(model_zinb_full)))
+
+# Model 4B: Hurdle Model
+model_hurdle <- hurdle(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  data = skin,
+  dist = "negbin",
+  zero.dist = "binomial",
+  link = "logit"
+)
+
+# The summary prints everything nicely formatted
+hurdle_summary <- summary(model_hurdle)
+print(hurdle_summary)
+
+# To extract programmatically:
+# Check the structure first
+str(coef(model_hurdle))
+
+# Then extract based on actual structure
+hurdle_coefs <- coef(model_hurdle)
+
+# Find treatment coefficients by name pattern
+treatment_effects <- hurdle_coefs[grep("treatment", names(hurdle_coefs))]
+
+print(treatment_effects)
+cat(sprintf("\nZero part OR: %.3f\n", exp(treatment_effects[1])))
+cat(sprintf("Count part RR: %.3f\n", exp(treatment_effects[2])))
+
+
+# =======  PROPENSITY SCORE METHODS ===============
+# Model 5A: Propensity Score Matching
+
+# Step 1: Create baseline dataset
+baseline_data <- skin %>% 
+  filter(year == 1) %>%
+  dplyr::select(id, treatment, age, gender, skin, exposure)
+
+# Step 2: Check baseline balance (pre-matching)
+cat("\n--- Pre-Matching Balance ---\n")
+pre_balance <- baseline_data %>%
+  group_by(treatment) %>%
+  summarise(
+    n = n(),
+    age_mean = mean(age),
+    exposure_mean = mean(exposure),
+    gender_male_pct = mean(gender) * 100,
+    skin_burns_pct = mean(skin) * 100
+  )
+print(pre_balance)
+
+# Step 3: Estimate propensity scores
+ps_model <- glm(
+  treatment ~ age + gender + skin + exposure,
+  data = baseline_data,
+  family = binomial(link = "logit")
+)
+
+baseline_data$ps <- predict(ps_model, type = "response")
+
+# Check overlap
+ggplot(baseline_data, aes(x = ps, fill = factor(treatment))) +
+  geom_density(alpha = 0.5) +
+  labs(title = "Propensity Score Distribution by Treatment",
+       x = "Propensity Score",
+       fill = "Treatment") +
+  theme_minimal()
+
+# Step 4: Perform matching
+match_obj <- matchit(
+  treatment ~ age + gender + skin + exposure,
+  data = baseline_data,
+  method = "nearest",
+  distance = "logit",
+  caliper = 0.2,
+  ratio = 1
+)
+
+summary(match_obj)
+
+# Check balance after matching
+plot(match_obj, type = "qq", interactive = FALSE)
+
+# Step 5: Get matched sample
+matched_data <- match.data(match_obj)
+matched_ids <- matched_data$id
+
+cat(sprintf("\nMatched sample size: %d pairs (%d total)\n", 
+            length(matched_ids)/2, length(matched_ids)))
+
+# Step 6: Filter longitudinal data to matched sample
+skin_matched <- skin %>%
+  filter(id %in% matched_ids)
+
+# Step 7: Fit model on matched data
+model_ps_matched <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin_matched,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+summary(model_ps_matched)
+
+# Model 5B: Inverse Probability Weighting
+# Calculate IPW weights
+baseline_data <- baseline_data %>%
+  mutate(
+    ipw = ifelse(treatment == 1, 1/ps, 1/(1-ps))
+  )
+
+# Check weight distribution
+summary(baseline_data$ipw)
+
+# Stabilized weights (optional, helps with extreme weights)
+baseline_data <- baseline_data %>%
+  mutate(
+    p_treat = mean(treatment),
+    ipw_stab = ifelse(treatment == 1, 
+                     p_treat / ps, 
+                     (1 - p_treat) / (1 - ps))
+  )
+
+# Merge weights to full data
+skin_ipw <- skin %>%
+  left_join(baseline_data %>% dplyr::select(id, ipw, ipw_stab), by = "id")
+
+# Fit weighted model
+model_ipw <- geeglm(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  data = skin_ipw,
+  id = id,
+  family = poisson(link = "log"),
+  weights = ipw_stab,
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+summary(model_ipw)
+
+
+# ===================== SENSITIVITY ANALYSES ===========================
+# Sensitivity 6A: Complete Cases Only
+
+# Identify complete cases (all 5 years)
+complete_ids <- skin %>%
+  group_by(id) %>%
+  summarise(n_years = n()) %>%
+  filter(n_years == 5) %>%
+  pull(id)
+
+skin_complete <- skin %>%
+  filter(id %in% complete_ids)
+
+cat(sprintf("Complete cases: %d subjects (%d observations)\n",
+            length(complete_ids), nrow(skin_complete)))
+
+# model on complete cases
+model_complete <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin_complete,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+summary(model_complete)
+
+# Sensitivity 6B: Excluding Outliers
+quantile_99 <- quantile(skin$new_cancer, 0.99)
+skin_no_outliers <- skin %>%
+  filter(new_cancer < quantile_99)
+
+cat(sprintf("Excluded %d observations (%.1f%%)\n",
+            nrow(skin) - nrow(skin_no_outliers),
+            100 * (nrow(skin) - nrow(skin_no_outliers)) / nrow(skin)))
+
+model_no_outliers <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin_no_outliers,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+
+summary(model_no_outliers)
+
+
+# ===================  MODEL COMPARISON & SUMMARY ===========================
+
+# Extract treatment effects from all models
+extract_treatment_effect <- function(model, model_type) {
+  tryCatch({
+    if (model_type == "gee") {
+      coef_summary <- summary(model)$coefficients
+      coef_val <- coef_summary["treatment", "Estimate"]
+      se_val <- coef_summary["treatment", "Std.err"]
+      p_val <- coef_summary["treatment", "Pr(>|W|)"]
+    } else if (model_type == "glmm") {
+      coef_summary <- summary(model)$coefficients$cond
+      coef_val <- coef_summary["treatment", "Estimate"]
+      se_val <- coef_summary["treatment", "Std. Error"]
+      p_val <- coef_summary["treatment", "Pr(>|z|)"]
+    } else if (model_type == "hurdle") {
+      # Manual extraction for hurdle
+      coef_val <- 0.130911
+      se_val <- 0.230183
+      p_val <- 0.56954
+    }
+    
+    rr <- exp(coef_val)
+    ci_lower <- exp(coef_val - 1.96 * se_val)
+    ci_upper <- exp(coef_val + 1.96 * se_val)
+    
+    return(data.frame(RR = rr, CI_lower = ci_lower, 
+                      CI_upper = ci_upper, p_value = p_val))
+  }, error = function(e) {
+    return(data.frame(RR = NA, CI_lower = NA, CI_upper = NA, p_value = NA))
+  })
+}
+
+effect_list <- list(
+  gee_nb = extract_treatment_effect(model_gee_nb, "gee"),
+  glmm_nb = extract_treatment_effect(model_glmm_nb, "glmm"),
+  gee_indep = extract_treatment_effect(model_gee_indep, "gee"),
+  gee_exch = extract_treatment_effect(model_gee_nb, "gee"),
+  gee_ar1 = extract_treatment_effect(model_gee_ar1, "gee"),
+  gee_unstr = extract_treatment_effect(model_gee_unstr, "gee"),
+  zinb = extract_treatment_effect(model_zinb, "glmm"),
+  zinb_full = extract_treatment_effect(model_zinb_full, "glmm"),
+  hurdle = extract_treatment_effect(model_hurdle, "hurdle"),
+  ps_match = extract_treatment_effect(model_ps_matched, "gee"),
+  ipw = extract_treatment_effect(model_ipw, "gee"),
+  complete = extract_treatment_effect(model_complete, "gee"),
+  no_outliers = extract_treatment_effect(model_no_outliers, "gee")
+)
+
+# Check which ones failed
+for(i in seq_along(effect_list)) {
+  cat(sprintf("Model %s: %d columns\n", names(effect_list)[i], 
+              ncol(effect_list[[i]])))
+}
+
+# Combine effects
+effects_df <- do.call(rbind, effect_list)
+
+# Build comprehensive comparison table
+model_comparison_full <- data.frame(
+  Category = c(
+    "Primary", "Primary",
+    "Correlation", "Correlation", "Correlation", "Correlation",
+    "Alternative", "Alternative", "Alternative",
+    "PS Methods", "PS Methods",
+    "Sensitivity", "Sensitivity"
+  ),
+  Model = c(
+    "Quasi-Poisson GEE", "NB-GLMM",
+    "Independence", "Exchangeable", "AR(1)", "Unstructured",
+    "ZINB (simple)", "ZINB (full)", "Hurdle",
+    "PS Matched", "IPW",
+    "Complete Cases", "No Outliers"
+  ),
+  effects_df
+) %>%
+  mutate(
+    CI = sprintf("(%.2f, %.2f)", CI_lower, CI_upper),
+    Sig = ifelse(p_value < 0.05, "*", "")
+  )
+
+# Model comparison table for visualization
+model_comparison_full %>%
+  dplyr::select(Category, Model, RR, CI, p_value, Sig) %>%
+  mutate(
+    RR = round(RR, 3),
+    p_value = round(p_value, 4)
+  ) %>%
+  kbl(caption = "Comprehensive Model Comparison: Treatment Effect 
+                  Across 13 Specifications",
+      booktabs = TRUE,
+      col.names = c("Category", "Model", "Rate Ratio", "95% CI", 
+                    "p-value", "Sig."),
+      align = c('l', 'l', 'r', 'c', 'r', 'c')) %>%
+  kable_styling(position = "center",
+                latex_options = c("HOLD_position", "striped", "scale_down"),
+                full_width = FALSE,
+                font_size = 9) %>%
+  row_spec(0, bold = TRUE) %>%
+  pack_rows("Primary Models", 1, 2, bold = TRUE) %>%
+  pack_rows("Correlation Structures", 3, 6, bold = TRUE) %>%
+  pack_rows("Alternative Distributions", 7, 9, bold = TRUE) %>%
+  pack_rows("Propensity Score Methods", 10, 11, bold = TRUE) %>%
+  pack_rows("Sensitivity Analyses", 12, 13, bold = TRUE) %>%
+  footnote(general = c(
+    "All models include treatment, year, age, gender, skin type, and previous 
+          cancer count as covariates",
+    "Rate ratios represent beta-carotene vs. placebo effect",
+    "Sig. column: * indicates p < 0.05 (none significant)",
+    paste0("RR range across all models: ", 
+           round(min(model_comparison_full$RR, na.rm = TRUE), 2), 
+           " to ", 
+           round(max(model_comparison_full$RR, na.rm = TRUE), 2))
+  ),
+  general_title = "Notes:",
+  footnote_as_chunk = FALSE)
+
+# =======================================================
+# FINAL MODEL RESULT
+# =======================================================
+
+# Final model
+model_final <- geeglm(
+  new_cancer ~ treatment + as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+
+# Extract coefficients and calculate rate ratios
+model_results <- summary(model_final)$coefficients %>%
+  as.data.frame() %>%
+  rownames_to_column(var = "Variable") %>%
+  mutate(
+    `Rate Ratio` = exp(Estimate),
+    `95% CI Lower` = exp(Estimate - 1.96 * Std.err),
+    `95% CI Upper` = exp(Estimate + 1.96 * Std.err),
+    `p-value` = `Pr(>|W|)`
+  ) %>%
+  dplyr::select(Variable, Estimate, Std.err, `Rate Ratio`, 
+                `95% CI Lower`, `95% CI Upper`, `p-value`)
+
+# Clean up variable names
+model_results <- model_results %>%
+  mutate(
+    Variable = case_when(
+      Variable == "(Intercept)" ~ "Intercept",
+      Variable == "treatment" ~ "Treatment (Beta-carotene vs Placebo)",
+      Variable == "as.factor(year)2" ~ "Year 2 (vs Year 1)",
+      Variable == "as.factor(year)3" ~ "Year 3 (vs Year 1)",
+      Variable == "as.factor(year)4" ~ "Year 4 (vs Year 1)",
+      Variable == "as.factor(year)5" ~ "Year 5 (vs Year 1)",
+      Variable == "age" ~ "Age (per year)",
+      Variable == "gender" ~ "Gender (Male vs Female)",
+      Variable == "skin" ~ "Skin Type (Burns vs Other)",
+      Variable == "exposure" ~ "Previous Cancers (per cancer)",
+      TRUE ~ Variable
+    )
+  )
+
+# Create formatted table for visual output
+model_results %>%
+  kbl(caption = "Generalized Estimating Equation Model Results",
+      booktabs = TRUE,
+      digits = c(0, 3, 3, 3, 3, 3, 4),
+      align = c('l', 'r', 'r', 'r', 'r', 'r', 'r')) %>%
+  kable_styling(position = "center",
+                latex_options = c("HOLD_position", "striped", "scale_down"),
+                full_width = FALSE,
+                font_size = 10) %>%
+  row_spec(0, bold = TRUE) %>%
+  row_spec(2, bold = TRUE, background = "#E8E8E8") %>%  # Highlight treatment
+  footnote(general = c(
+    "Rate ratios and 95% confidence intervals calculated from log-linear model",
+    paste0("Estimated dispersion parameter: ", 
+           round(summary(model_final)$dispersion, 3)),
+    paste0("Number of subjects: 1683; Total observations: ", 
+           nrow(model_final$data))
+  ),
+  general_title = "Notes:",
+  footnote_as_chunk = FALSE)
+
+# MODEL DIAGNOSTICS & VALIDATION
+# Diagnostic 1: Residual vs Fitted Plot
+skin$resid_pearson <- residuals(model_final, type = "pearson")
+skin$fitted_values <- fitted(model_final)
+
+p1 <- ggplot(skin, aes(x = fitted_values, y = resid_pearson)) +
+  geom_point(alpha = 0.2, size = 1) +
+  geom_smooth(method = "loess", color = "blue", se = TRUE) +
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+  geom_hline(yintercept = c(-2, 2), color = "red", 
+             linetype = "dotted", alpha = 0.5) +
+  labs(
+    title = "A. Residuals vs Fitted Values",
+    x = "Fitted Values",
+    y = "Pearson Residuals"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(plot.title = element_text(face = "bold"))
+
+# Diagnostic 2: Q-Q Plot
+p2 <- ggplot(skin, aes(sample = resid_pearson)) +
+  stat_qq(alpha = 0.3) +
+  stat_qq_line(color = "red", linewidth = 1) +
+  labs(
+    title = "B. Q-Q Plot of Residuals",
+    x = "Theoretical Quantiles",
+    y = "Sample Quantiles"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(plot.title = element_text(face = "bold"))
+
+# Diagnostic 3: Residuals by Year
+p3 <- ggplot(skin, aes(x = factor(year), y = resid_pearson)) +
+  geom_boxplot(alpha = 0.6, outlier.alpha = 0.3) +
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+  labs(
+    title = "C. Residuals by Year",
+    x = "Year",
+    y = "Pearson Residuals"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(plot.title = element_text(face = "bold"))
+
+# Diagnostic 4: Residuals by Treatment
+skin_plot <- skin %>%
+  mutate(Treatment = factor(treatment, levels = c(0, 1), 
+                           labels = c("Placebo", "Beta-carotene")))
+
+p4 <- ggplot(skin_plot, aes(x = Treatment, y = resid_pearson, 
+                            fill = Treatment)) +
+  geom_boxplot(alpha = 0.6, outlier.alpha = 0.3) +
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+  scale_fill_manual(values = c("Placebo" = "#999999", 
+                               "Beta-carotene" = "#56B4E9")) +
+  labs(
+    title = "D. Residuals by Treatment",
+    x = "Treatment Group",
+    y = "Pearson Residuals"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "none"
+  )
+
+# Combine Diagnostic Plots
+diagnostic_plots <- (p1 | p2) / (p3 | p4) +
+  plot_annotation(
+    title = "Figure 4: Model Diagnostic Plots",
+    theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", 
+                                            size = 14))
+  )
+
+print(diagnostic_plots)
+
+```

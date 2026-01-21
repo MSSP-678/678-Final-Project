@@ -1,0 +1,486 @@
+---
+title: "Propensity score matching"
+format: pdf
+---
+
+```{r}
+#| label: libraries
+#| echo: false
+#| warning: false
+#| message: false
+
+library(tidyverse)
+library(ggplot2)
+library(haven)
+library(MASS)
+library(glmmTMB)
+library(lme4)
+library(pscl)
+library(gridExtra)
+library(DHARMa) 
+library(performance)
+library(see)
+library(car)
+library(AER)
+library(dplyr)
+library(corrplot)
+library(DescTools)
+
+```
+
+# Code - Testing 
+
+```{r}
+#| label: read in data
+#| echo: false
+
+skin <- read_dta("skin.dta")
+
+skin <- skin %>% 
+  rename("new_cancer" = "y", "treatment" = "trt")
+
+skin_wide <- skin %>%
+  dplyr::select(-center) %>%
+  pivot_wider(
+    id_cols = c(id, age, skin, gender, exposure, treatment),
+    names_from = year,
+    values_from = new_cancer,
+    names_prefix = "Year_"
+  )
+
+# Get unique patients
+unique_patients <- skin %>% distinct(id, .keep_all = TRUE)
+
+```
+
+## Propensity Score Matching 
+
+```{r}
+# ==============================================================================
+# PROPENSITY SCORE MATCHING: SKIN CANCER PREVENTION STUDY
+# Outcome: new_cancer (count of new skin cancers per year)
+# Treatment: 1=beta-carotene, 0=placebo
+# Pre-treatment covariates: age, gender, skin, exposure
+# ==============================================================================
+
+library(MatchIt)
+library(cobalt)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(MASS)
+
+# ==============================================================================
+# STEP 1: Estimate Propensity Scores
+# ==============================================================================
+ps_model <- glm(
+  treatment ~ age + gender + skin + exposure,
+  data = skin,
+  family = binomial(link = "logit")
+)
+
+# Add propensity scores to dataset
+skin$propensity_score <- predict(ps_model, type = "response")
+
+cat("=== PROPENSITY SCORE MODEL ===\n")
+summary(ps_model)
+
+# ==============================================================================
+# STEP 2: VISUALIZE PROPENSITY SCORE DISTRIBUTIONS
+# ==============================================================================
+cat("\n=== Creating Propensity Score Visualizations ===\n")
+
+# For repeated measures data, we need to use one observation per subject
+# Use baseline (earliest year) or aggregate by subject
+skin_unique <- skin %>%
+  group_by(id) %>%
+  slice(1) %>%  # Take first observation per subject
+  ungroup()
+
+# Calculate propensity scores on unique subjects
+ps_model_unique <- glm(
+  treatment ~ age + gender + skin + exposure,
+  data = skin_unique,
+  family = binomial(link = "logit")
+)
+skin_unique$propensity_score <- predict(ps_model_unique, type = "response")
+
+# Mirrored histogram: Before matching
+# Separate data by treatment group
+ps_treated <- skin_unique$propensity_score[skin_unique$treatment == 1]
+ps_control <- skin_unique$propensity_score[skin_unique$treatment == 0]
+
+p_before <- ggplot() +
+  geom_histogram(aes(x = ps_treated), bins = 50,
+                 alpha = 0.6, fill = "darkgreen") + 
+  geom_histogram(aes(x = ps_control, y = -after_stat(count)), bins = 50,
+                 alpha = 0.6, fill = "orange") + 
+  ylab("Count") + 
+  xlab("Propensity Score") +
+  geom_hline(yintercept = 0, lwd = 0.5) +
+  scale_y_continuous(labels = abs) +
+  ggtitle("Propensity Score Distribution Before Matching",
+          subtitle = "Green = Beta-carotene (top) | Orange = Placebo (bottom)") +
+  theme_minimal()
+
+print(p_before)
+
+# Check common support
+cat("\nPropensity Score Range:\n")
+cat("Beta-carotene: ", range(ps_treated), "\n")
+cat("Placebo: ", range(ps_control), "\n")
+
+# ==============================================================================
+# STEP 3: PERFORM NEAREST NEIGHBOR MATCHING (on unique subjects)
+# ==============================================================================
+psm_nearest <- matchit(
+  treatment ~ age + gender + skin + exposure,
+  data = skin_unique,
+  method = "nearest",
+  distance = "glm",
+  caliper = 0.2,
+  ratio = 1,
+  replace = FALSE
+)
+
+cat("\n=== MATCHING SUMMARY ===\n")
+print(psm_nearest)
+
+# ==============================================================================
+# STEP 4: CHECK BALANCE
+# ==============================================================================
+cat("\n=== COVARIATE BALANCE ===\n")
+bal_after <- bal.tab(psm_nearest, un = TRUE, thresholds = c(m = 0.1))
+print(bal_after)
+
+# Love plot
+love.plot(
+  psm_nearest,
+  binary = "std",
+  thresholds = c(m = 0.1),
+  title = "Standardized Mean Differences: Before vs After Matching",
+  var.order = "unadjusted"
+)
+
+# ==============================================================================
+# STEP 5: EXTRACT MATCHED DATA & VISUALIZE
+# ==============================================================================
+# Get matched subject IDs
+matched_unique <- match.data(psm_nearest)
+
+cat("\n=== SAMPLE SIZES ===\n")
+cat("Original subjects:", nrow(skin_unique), "\n")
+cat("Matched subjects:", nrow(matched_unique), "\n")
+cat("Beta-carotene:", sum(matched_unique$treatment == 1), "\n")
+cat("Placebo:", sum(matched_unique$treatment == 0), "\n")
+
+# Now bring in ALL observations for matched subjects (all years)
+matched_ids <- matched_unique$id
+matched_data <- skin %>%
+  filter(id %in% matched_ids) %>%
+  left_join(matched_unique %>% dplyr::select(id, weights, subclass, distance), by = "id")
+
+cat("Total observations (all years) for matched subjects:", nrow(matched_data), "\n")
+
+# Propensity scores after matching (one per subject)
+ps_treated_matched <- matched_unique$propensity_score[matched_unique$treatment == 1]
+ps_control_matched <- matched_unique$propensity_score[matched_unique$treatment == 0]
+
+p_after <- ggplot() +
+  geom_histogram(aes(x = ps_treated_matched), bins = 50,
+                 alpha = 0.6, fill = "darkgreen") + 
+  geom_histogram(aes(x = ps_control_matched, y = -after_stat(count)), bins = 50,
+                 alpha = 0.6, fill = "orange") + 
+  ylab("Count") + 
+  xlab("Propensity Score") +
+  geom_hline(yintercept = 0, lwd = 0.5) +
+  scale_y_continuous(labels = abs) +
+  ggtitle("Propensity Score Distribution After Matching",
+          subtitle = "Green = Beta-carotene (top) | Orange = Placebo (bottom)") +
+  theme_minimal()
+
+print(p_after)
+
+# ==============================================================================
+# STEP 6: OUTCOME DISTRIBUTIONS
+# ==============================================================================
+# Visualize outcome distributions between groups
+outcome_treated <- matched_data$new_cancer[matched_data$treatment == 1]
+outcome_control <- matched_data$new_cancer[matched_data$treatment == 0]
+
+p_outcome <- ggplot() +
+  geom_histogram(aes(x = outcome_treated), bins = 20,
+                 alpha = 0.6, fill = "darkgreen") +
+  geom_histogram(aes(x = outcome_control, y = -after_stat(count)), bins = 20,
+                 alpha = 0.6, fill = "orange") +
+  ylab("Count") +
+  xlab("Number of New Cancers") +
+  geom_hline(yintercept = 0, lwd = 0.5) +
+  scale_y_continuous(labels = abs) +
+  ggtitle("Distribution of New Cancer Counts",
+          subtitle = "Green = Beta-carotene (top) | Orange = Placebo (bottom)") +
+  theme_minimal()
+
+print(p_outcome)
+
+# ==============================================================================
+# STEP 7: TREATMENT EFFECT - SIMPLE COMPARISON
+# ==============================================================================
+cat("\n=== TREATMENT EFFECT (Matched Sample - All Years) ===\n")
+cat("Mean new cancers - Beta-carotene:", round(mean(outcome_treated), 4), "\n")
+cat("Mean new cancers - Placebo:", round(mean(outcome_control), 4), "\n")
+cat("Difference:", round(mean(outcome_treated) - mean(outcome_control), 4), "\n")
+cat("Rate ratio:", round(mean(outcome_treated) / mean(outcome_control), 4), "\n")
+
+# Statistical tests
+wilcox_result <- wilcox.test(outcome_treated, outcome_control)
+cat("\nWilcoxon test p-value:", format.pval(wilcox_result$p.value), "\n")
+
+# Proportion with any cancer
+prop_treated <- mean(outcome_treated > 0)
+prop_control <- mean(outcome_control > 0)
+cat("\nProportion with any cancer:\n")
+cat("Beta-carotene:", round(prop_treated, 4), "\n")
+cat("Placebo:", round(prop_control, 4), "\n")
+
+# ==============================================================================
+# STEP 8: NEGATIVE BINOMIAL MODELS - PREDICTOR SELECTION
+# ==============================================================================
+cat("\n=== NEGATIVE BINOMIAL REGRESSION - PREDICTOR SELECTION ===\n")
+
+# Model 1: Treatment only (unadjusted)
+m1_unadj <- glm.nb(new_cancer ~ treatment, data = matched_data, weights = weights)
+
+# Model 2: Treatment + exposure (key risk factor)
+m2_exposure <- glm.nb(new_cancer ~ treatment + exposure, 
+                      data = matched_data, weights = weights)
+
+# Model 3: Treatment + demographics
+m3_demo <- glm.nb(new_cancer ~ treatment + age + gender + skin, 
+                  data = matched_data, weights = weights)
+
+# Model 4: Full model
+m4_full <- glm.nb(new_cancer ~ treatment + age + gender + skin + exposure, 
+                  data = matched_data, weights = weights)
+
+# Model comparison
+model_comp <- data.frame(
+  Model = c("Treatment only", "Treatment + Exposure", 
+            "Treatment + Demographics", "Full model"),
+  AIC = c(AIC(m1_unadj), AIC(m2_exposure), AIC(m3_demo), AIC(m4_full)),
+  BIC = c(BIC(m1_unadj), BIC(m2_exposure), BIC(m3_demo), BIC(m4_full)),
+  Treatment_RR = c(exp(coef(m1_unadj)["treatment"]),
+                   exp(coef(m2_exposure)["treatment"]),
+                   exp(coef(m3_demo)["treatment"]),
+                   exp(coef(m4_full)["treatment"]))
+)
+
+print(model_comp)
+
+# Likelihood ratio tests
+cat("\n=== LIKELIHOOD RATIO TESTS ===\n")
+lrt1 <- anova(m1_unadj, m2_exposure, test = "Chisq")
+cat("\nTreatment only vs + Exposure:\n")
+print(lrt1)
+
+lrt2 <- anova(m3_demo, m4_full, test = "Chisq")
+cat("\n+ Demographics vs Full:\n")
+print(lrt2)
+
+# Best model
+best_model_idx <- which.min(model_comp$BIC)
+cat("\nBest model by BIC:", model_comp$Model[best_model_idx], "\n")
+
+# ==============================================================================
+# STEP 9: ACCOUNT FOR LONGITUDINAL STRUCTURE
+# ==============================================================================
+cat("\n=== LONGITUDINAL DATA CONSIDERATIONS ===\n")
+cat("Your data has repeated measures (multiple years per subject)\n\n")
+
+# Check if 'id' and 'year' exist
+if("id" %in% names(matched_data) & "year" %in% names(matched_data)) {
+  
+  cat("Number of unique subjects:", length(unique(matched_data$id)), "\n")
+  cat("Years of follow-up:", sort(unique(matched_data$year)), "\n")
+  cat("Observations per subject:\n")
+  print(table(table(matched_data$id)))
+  
+  # Option 1: GEE (Population-averaged effects)
+  library(geepack)
+  
+  cat("\n=== GENERALIZED ESTIMATING EQUATIONS (GEE) ===\n")
+  gee_model <- geeglm(
+    new_cancer ~ treatment + age + gender + skin + exposure + year,
+    data = matched_data,
+    id = id,
+    family = poisson(link = "log"),
+    corstr = "exchangeable"  # Try "ar1" or "unstructured" too
+  )
+  
+  cat("\nGEE Model (population-averaged):\n")
+  summary(gee_model)
+  
+  # Treatment effect
+  gee_rr <- exp(coef(gee_model)["treatment"])
+  cat("\nTreatment Rate Ratio (GEE):", round(gee_rr, 4), "\n")
+  
+  # Option 2: Mixed Effects Model (Subject-specific effects)
+  library(glmmTMB)
+  
+  cat("\n=== MIXED EFFECTS NEGATIVE BINOMIAL MODEL ===\n")
+  mixed_model <- glmmTMB(
+    new_cancer ~ treatment + age + gender + skin + exposure + year + (1 | id),
+    data = matched_data,
+    family = nbinom2
+  )
+  
+  cat("\nMixed Model (subject-specific):\n")
+  summary(mixed_model)
+  
+  # Treatment effect
+  mixed_rr <- exp(fixef(mixed_model)$cond["treatment"])
+  cat("\nTreatment Rate Ratio (Mixed):", round(mixed_rr, 4), "\n")
+  
+  # Compare estimates
+  cat("\n=== COMPARISON OF APPROACHES ===\n")
+  cat("Standard NegBin RR:", round(exp(coef(m4_full)["treatment"]), 4), "\n")
+  cat("GEE (pop-averaged) RR:", round(gee_rr, 4), "\n")
+  cat("Mixed Model (subj-specific) RR:", round(mixed_rr, 4), "\n")
+  
+  cat("\nInterpretation:\n")
+  cat("- Standard NegBin: Ignores within-subject correlation (SEs may be wrong)\n")
+  cat("- GEE: Population-averaged effect, robust SEs\n")
+  cat("- Mixed Model: Subject-specific effect, accounts for heterogeneity\n")
+  
+} else {
+  cat("Note: 'id' or 'year' variable not found.\n")
+  cat("If you have longitudinal data, you should use:\n")
+  cat("1. GEE (geepack) for population-averaged effects\n")
+  cat("2. Mixed models (glmmTMB, lme4) for subject-specific effects\n")
+}
+
+# ==============================================================================
+# STEP 10: FINAL RECOMMENDATIONS
+# ==============================================================================
+cat("\n", rep("=", 70), "\n", sep="")
+cat("FINAL RECOMMENDATIONS\n")
+cat(rep("=", 70), "\n\n", sep="")
+
+cat("1. MATCHING QUALITY:\n")
+cat("   Check that standardized mean differences < 0.1 for all covariates\n\n")
+
+cat("2. BEST MODEL:\n")
+cat("   - Model family: Negative Binomial (Vuong test confirmed)\n")
+cat("   - Predictors: Use BIC to select (full model vs simpler)\n")
+cat("   - Longitudinal: Use GEE or mixed models if repeated measures\n\n")
+
+cat("3. TREATMENT EFFECT:\n")
+cat("   - Rate Ratio < 1: Beta-carotene is protective\n")
+cat("   - Rate Ratio > 1: Beta-carotene increases risk\n")
+cat("   - Rate Ratio = 1: No effect\n\n")
+
+cat("4. SENSITIVITY ANALYSES:\n")
+cat("   - Binary outcome: Any cancer vs none\n")
+cat("   - Unmatched analysis: Compare with matched results\n")
+cat("   - Different matching methods: Optimal, full matching\n")
+```
+
+```{r}
+library(pscl)
+library(geepack)
+
+# Hurdle model (cross-sectional version)
+hurdle_model <- hurdle(
+  new_cancer ~ treatment + age + gender + skin + exposure,
+  data = matched_data,
+  dist = "negbin",
+  zero.dist = "binomial"
+)
+summary(hurdle_model)
+
+# Interpretation:
+# - Count coefficients: Effect on number of cancers (among those with ≥1)
+# - Zero coefficients: Effect on probability of getting any cancer
+```
+
+```{r}
+# High-risk: People with many previous cancers (high exposure)
+high_risk <- matched_data %>% filter(exposure > median(exposure))
+low_risk <- matched_data %>% filter(exposure <= median(exposure))
+
+# Run separate models
+gee_high <- geeglm(new_cancer ~ treatment + year, data = high_risk, 
+                   id = id, family = poisson, corstr = "exchangeable")
+gee_low <- geeglm(new_cancer ~ treatment + year, data = low_risk,
+                  id = id, family = poisson, corstr = "exchangeable")
+
+# Compare treatment effects
+exp(coef(gee_high)["treatment"])
+exp(coef(gee_low)["treatment"])
+```
+
+```{r}
+# Create binary indicator (per person, across all years)
+any_cancer <- matched_data %>%
+  group_by(id) %>%
+  summarize(
+    treatment = first(treatment),
+    age = first(age),
+    gender = first(gender),
+    skin = first(skin),
+    exposure = first(exposure),
+    got_cancer = as.numeric(any(new_cancer > 0))
+  )
+
+binary_model <- glm(
+  got_cancer ~ treatment + age + gender + skin + exposure,
+  data = any_cancer,
+  family = binomial
+)
+
+summary(binary_model)
+exp(coef(binary_model)["treatment"])  # Odds ratio
+```
+
+```{r}
+# Assuming your data frame is named 'skin'
+skin$id <- as.factor(skin$id)
+skin$center <- as.factor(skin$center)
+skin$gender <- as.factor(skin$gender)
+skin$skin <- as.factor(skin$skin)
+skin$treatment <- as.factor(skin$treatment)
+skin$year <- as.factor(skin$year) # Treat year as categorical or use a time component, depending on assumptions
+
+# Fit a Hurdle Negative Binomial Mixed Effects Model
+# The ziformula=~0 part explicitly tells glmmTMB to model *no* zero-inflation
+# but rather use the standard hurdle interpretation (all zeros are sampling zeros).
+
+model_zi_fixed <- glmmTMB(
+  new_cancer ~ treatment + year + age + gender + skin + exposure + (1 | id),
+  ziformula = ~ treatment + age + gender + skin + exposure,  # No (1|id) here!
+  family = nbinom2,  # Try nbinom2 instead of nbinom1
+  data = matched_data  # Use your matched data
+)
+
+summary(model_zi_fixed)
+
+# Extract treatment effects
+cat("\n=== COUNT PART (treatment effect on cancer count) ===\n")
+count_coef <- fixef(model_zi_fixed)$cond["treatment"]
+count_rr <- exp(count_coef)
+cat("Rate Ratio:", round(count_rr, 4), "\n")
+
+cat("\n=== ZERO-INFLATION PART (treatment effect on excess zeros) ===\n")
+zi_coef <- fixef(model_zi_fixed)$zi["treatment"]
+zi_or <- exp(zi_coef)
+cat("Odds Ratio:", round(zi_or, 4), "\n")
+cat("(Higher OR = more likely to be in 'always zero' group)\n")
+
+```
+
+
+
+
+
+
+

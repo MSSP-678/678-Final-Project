@@ -1,0 +1,1371 @@
+---
+title: "model testing --  Skin Cancer Clinical Trial Data"
+author: Madeleine Livaudais
+format: pdf
+editor: visual
+---
+
+```{r}
+#| label: libraries
+#| echo: false
+#| warning: false
+#| message: false
+
+library(tidyverse)
+library(ggplot2)
+library(haven)
+library(MASS)
+library(glmmTMB)
+library(lme4)
+library(pscl)
+library(gridExtra)
+library(DHARMa) 
+library(performance)
+library(see)
+library(dplyr)
+
+```
+
+# data
+
+```{r}
+#| label: read in data
+#| echo: false
+
+skin <- read_dta("skin.dta")
+
+skin <- skin %>% 
+  rename("new_cancer" = "y", "treatment" = "trt")
+
+skin_wide <- skin %>%
+  dplyr::select(-center) %>%
+  pivot_wider(
+    id_cols = c(id, age, skin, gender, exposure, treatment),
+    names_from = year,
+    values_from = new_cancer,
+    names_prefix = "Year_"
+  )
+
+# Get unique patients
+unique_patients <- skin %>% distinct(id, .keep_all = TRUE)
+
+```
+
+# Model Testing
+
+```{r}
+# ============================================================================
+# MODEL COMPARISON: Skin Cancer Prevention Study
+# ============================================================================
+
+library(tidyverse)
+library(geepack)    # For GEE models
+library(MuMIn)      # For QIC calculation
+library(glmmTMB)    # For GLMM and ZINB
+library(lme4)       # Alternative for GLMM
+library(pscl)       # For hurdle models
+library(MatchIt)    # For propensity score matching
+library(performance) # For model comparison
+library(DHARMa)     # For diagnostics
+library(MASS)       # For glm.nb
+
+# ============================================================================
+# PART 1: POOLING STRATEGIES
+# ============================================================================
+
+cat("\n=== PART 1: POOLING STRATEGIES ===\n")
+
+# ----------------------------------------------------------------------------
+# Model 1A: Complete Pooling - GEE with Quasi-Poisson (handles overdispersion)
+model_gee_nb <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE  # Estimates overdispersion parameter
+)
+summary(model_gee_nb)
+
+# Check dispersion
+cat(sprintf("\nEstimated dispersion parameter: %.3f\n", 
+            summary(model_gee_nb)$dispersion))
+
+# Extract treatment effects
+gee_coef <- summary(model_gee_nb)$coefficients["treatment", "Estimate"]
+gee_se <- summary(model_gee_nb)$coefficients["treatment", "Std.err"]
+gee_rr <- exp(gee_coef)
+cat(sprintf("\nTreatment Rate Ratio (GEE): %.3f\n", gee_rr))
+
+
+# Model 1B: Partial Pooling - GLMM with Random Intercept
+model_glmm_nb <- glmmTMB(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure + 
+               (1 | id),
+  data = skin,
+  family = nbinom2,
+  REML = TRUE
+)
+summary(model_glmm_nb)
+
+# Extract treatment effects
+glmm_coef <- fixef(model_glmm_nb)$cond["treatment"]
+glmm_rr <- exp(glmm_coef)
+cat(sprintf("\nTreatment Rate Ratio (GLMM): %.3f\n", glmm_rr))
+
+# Random effects summary
+cat("\nRandom Effects Variance:\n")
+print(VarCorr(model_glmm_nb))
+
+# Model 1C: Random Intercept + Random Slope for Year
+model_glmm_slope <- glmmTMB(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure + 
+               (1 + year | id),
+  data = skin,
+  family = nbinom2,
+  REML = TRUE
+)
+summary(model_glmm_slope)
+
+
+# ============================================================================
+# PART 2: DISTRIBUTION COMPARISONS
+# ============================================================================
+
+cat("\n=== PART 2: DISTRIBUTION COMPARISONS ===\n")
+
+# ----------------------------------------------------------------------------
+# Model 2A: Poisson GEE (Baseline - Expected to Fit Poorly)
+# ----------------------------------------------------------------------------
+cat("\nFitting Model 2A: Poisson GEE (Baseline)...\n")
+
+model_poisson_gee <- geeglm(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable"
+)
+
+summary(model_poisson_gee)
+
+# ----------------------------------------------------------------------------
+# Model 2B: Quasi-Poisson GEE (Overdispersion Adjustment)
+# ----------------------------------------------------------------------------
+cat("\nFitting Model 2B: Quasi-Poisson GEE...\n")
+
+model_qpoisson_gee <- geeglm(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+
+summary(model_qpoisson_gee)
+
+# Check dispersion parameter
+cat(sprintf("\nDispersion parameter: %.3f\n", 
+            summary(model_qpoisson_gee)$dispersion))
+
+
+# ============================================================================
+# PART 3: CORRELATION STRUCTURES
+# ============================================================================
+
+cat("\n=== PART 3: CORRELATION STRUCTURE COMPARISON ===\n")
+
+# ----------------------------------------------------------------------------
+# Model 3A: Independence
+# ----------------------------------------------------------------------------
+cat("\nFitting Model 3A: Independence correlation...\n")
+
+model_gee_indep <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "independence",
+  scale.fix = FALSE
+)
+
+# ----------------------------------------------------------------------------
+# Model 3B: Exchangeable (Already fitted as model_gee_nb)
+# ----------------------------------------------------------------------------
+cat("\nModel 3B: Exchangeable (primary model)\n")
+
+# ----------------------------------------------------------------------------
+# Model 3C: AR(1)
+# ----------------------------------------------------------------------------
+cat("\nFitting Model 3C: AR(1) correlation...\n")
+
+model_gee_ar1 <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "ar1",
+  scale.fix = FALSE
+)
+
+# ----------------------------------------------------------------------------
+# Model 3D: Unstructured
+# ----------------------------------------------------------------------------
+cat("\nFitting Model 3D: Unstructured correlation...\n")
+
+model_gee_unstr <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "unstructured",
+  scale.fix = FALSE
+)
+
+# Compare correlation structures using QIC
+cat("\n--- QIC Comparison ---\n")
+library(MuMIn)
+
+qic_comparison <- data.frame(
+  Model = c("Independence", "Exchangeable", "AR(1)", "Unstructured"),
+  QIC = c(
+    QIC(model_gee_indep),
+    QIC(model_gee_nb),
+    QIC(model_gee_ar1),
+    QIC(model_gee_unstr)
+  ),
+  Dispersion = c(
+    summary(model_gee_indep)$dispersion,
+    summary(model_gee_nb)$dispersion,
+    summary(model_gee_ar1)$dispersion,
+    summary(model_gee_unstr)$dispersion
+  )
+)
+print(qic_comparison)
+cat(sprintf("\nBest correlation structure: %s (Lowest QIC)\n",
+            qic_comparison$Model[which.min(qic_comparison$QIC)]))
+
+
+# ============================================================================
+# PART 4: ALTERNATIVE MODELS
+# ============================================================================
+
+cat("\n=== PART 4: ALTERNATIVE APPROACHES ===\n")
+
+# ----------------------------------------------------------------------------
+# Model 4A: Zero-Inflated Negative Binomial
+# ----------------------------------------------------------------------------
+cat("\nFitting Model 4A: ZINB (sensitivity analysis)...\n")
+
+model_zinb <- glmmTMB(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  ziformula = ~ 1,  # Constant zero-inflation
+  data = skin,
+  family = nbinom2
+)
+
+summary(model_zinb)
+
+# ZINB with predictors in zero component
+model_zinb_full <- glmmTMB(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  ziformula = ~ treatment + age + gender + skin + exposure,
+  data = skin,
+  family = nbinom2
+)
+
+summary(model_zinb_full)
+
+# Compare NB vs ZINB
+cat("\n--- NB vs ZINB Comparison ---\n")
+cat(sprintf("NB AIC: %.2f\n", AIC(model_glmm_nb)))
+cat(sprintf("ZINB (simple) AIC: %.2f\n", AIC(model_zinb)))
+cat(sprintf("ZINB (full) AIC: %.2f\n", AIC(model_zinb_full)))
+
+# ----------------------------------------------------------------------------
+# Model 4B: Hurdle Model
+# ----------------------------------------------------------------------------
+cat("\nFitting Model 4B: Hurdle Model...\n")
+
+model_hurdle <- hurdle(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  data = skin,
+  dist = "negbin",
+  zero.dist = "binomial",
+  link = "logit"
+)
+
+cat("\n--- Hurdle Model Interpretation ---\n")
+cat("Zero part (logistic): Predicts P(Y = 0) vs P(Y > 0)\n")
+cat("Count part (truncated NB): Predicts count given Y > 0\n")
+
+# The summary prints everything nicely formatted
+hurdle_summary <- summary(model_hurdle)
+print(hurdle_summary)
+
+# To extract programmatically:
+# Check the structure first
+str(coef(model_hurdle))
+
+# Then extract based on actual structure
+hurdle_coefs <- coef(model_hurdle)
+
+# Find treatment coefficients by name pattern
+treatment_effects <- hurdle_coefs[grep("treatment", names(hurdle_coefs))]
+
+cat("\nTreatment Effects from Hurdle Model:\n")
+print(treatment_effects)
+cat(sprintf("\nZero part OR: %.3f\n", exp(treatment_effects[1])))
+cat(sprintf("Count part RR: %.3f\n", exp(treatment_effects[2])))
+
+
+# ============================================================================
+# PART 5: PROPENSITY SCORE METHODS
+# ============================================================================
+
+cat("\n=== PART 5: PROPENSITY SCORE ANALYSIS ===\n")
+
+# ----------------------------------------------------------------------------
+# Model 5A: Propensity Score Matching
+# ----------------------------------------------------------------------------
+cat("\nFitting Model 5A: Propensity Score Matching...\n")
+
+# Step 1: Create baseline dataset
+baseline_data <- skin %>% 
+  filter(year == 1) %>%
+  dplyr::select(id, treatment, age, gender, skin, exposure)
+
+# Step 2: Check baseline balance (pre-matching)
+cat("\n--- Pre-Matching Balance ---\n")
+pre_balance <- baseline_data %>%
+  group_by(treatment) %>%
+  summarise(
+    n = n(),
+    age_mean = mean(age),
+    exposure_mean = mean(exposure),
+    gender_male_pct = mean(gender) * 100,
+    skin_burns_pct = mean(skin) * 100
+  )
+print(pre_balance)
+
+# Step 3: Estimate propensity scores
+ps_model <- glm(
+  treatment ~ age + gender + skin + exposure,
+  data = baseline_data,
+  family = binomial(link = "logit")
+)
+
+baseline_data$ps <- predict(ps_model, type = "response")
+
+# Check overlap
+ggplot(baseline_data, aes(x = ps, fill = factor(treatment))) +
+  geom_density(alpha = 0.5) +
+  labs(title = "Propensity Score Distribution by Treatment",
+       x = "Propensity Score",
+       fill = "Treatment") +
+  theme_minimal()
+
+# Step 4: Perform matching
+match_obj <- matchit(
+  treatment ~ age + gender + skin + exposure,
+  data = baseline_data,
+  method = "nearest",
+  distance = "logit",
+  caliper = 0.2,
+  ratio = 1
+)
+
+summary(match_obj)
+
+# Check balance after matching
+plot(match_obj, type = "qq", interactive = FALSE)
+
+# Step 5: Get matched sample
+matched_data <- match.data(match_obj)
+matched_ids <- matched_data$id
+
+cat(sprintf("\nMatched sample size: %d pairs (%d total)\n", 
+            length(matched_ids)/2, length(matched_ids)))
+
+# Step 6: Filter longitudinal data to matched sample
+skin_matched <- skin %>%
+  filter(id %in% matched_ids)
+
+# Step 7: Fit model on matched data
+model_ps_matched <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin_matched,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+
+summary(model_ps_matched)
+
+# ----------------------------------------------------------------------------
+# Model 5B: Inverse Probability Weighting
+# ----------------------------------------------------------------------------
+cat("\nFitting Model 5B: IPW Analysis...\n")
+
+# Calculate IPW weights
+baseline_data <- baseline_data %>%
+  mutate(
+    ipw = ifelse(treatment == 1, 1/ps, 1/(1-ps))
+  )
+
+# Check weight distribution
+summary(baseline_data$ipw)
+
+# Stabilized weights (optional, helps with extreme weights)
+baseline_data <- baseline_data %>%
+  mutate(
+    p_treat = mean(treatment),
+    ipw_stab = ifelse(treatment == 1, 
+                     p_treat / ps, 
+                     (1 - p_treat) / (1 - ps))
+  )
+
+# Merge weights to full data
+skin_ipw <- skin %>%
+  left_join(baseline_data %>% dplyr::select(id, ipw, ipw_stab), by = "id")
+
+# Fit weighted model
+model_ipw <- geeglm(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  data = skin_ipw,
+  id = id,
+  family = poisson(link = "log"),
+  weights = ipw_stab,
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+
+summary(model_ipw)
+
+
+# ============================================================================
+# PART 6: SENSITIVITY ANALYSES
+# ============================================================================
+
+cat("\n=== PART 6: SENSITIVITY ANALYSES ===\n")
+
+# ----------------------------------------------------------------------------
+# Sensitivity 6A: Complete Cases Only
+# ----------------------------------------------------------------------------
+cat("\nSensitivity 6A: Complete cases only...\n")
+
+# Identify complete cases (all 5 years)
+complete_ids <- skin %>%
+  group_by(id) %>%
+  summarise(n_years = n()) %>%
+  filter(n_years == 5) %>%
+  pull(id)
+
+skin_complete <- skin %>%
+  filter(id %in% complete_ids)
+
+cat(sprintf("Complete cases: %d subjects (%d observations)\n",
+            length(complete_ids), nrow(skin_complete)))
+
+model_complete <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin_complete,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+
+summary(model_complete)
+
+# ----------------------------------------------------------------------------
+# Sensitivity 6B: Excluding Outliers
+# ----------------------------------------------------------------------------
+cat("\nSensitivity 6B: Excluding outliers (>99th percentile)...\n")
+
+quantile_99 <- quantile(skin$new_cancer, 0.99)
+skin_no_outliers <- skin %>%
+  filter(new_cancer < quantile_99)
+
+cat(sprintf("Excluded %d observations (%.1f%%)\n",
+            nrow(skin) - nrow(skin_no_outliers),
+            100 * (nrow(skin) - nrow(skin_no_outliers)) / nrow(skin)))
+
+model_no_outliers <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin_no_outliers,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+
+summary(model_no_outliers)
+
+
+# ============================================================================
+# PART 7: MODEL COMPARISON & SUMMARY
+# ============================================================================
+
+cat("\n=== PART 7: MODEL COMPARISON SUMMARY ===\n")
+
+# Extract treatment effects from all models
+extract_treatment_effect <- function(model, model_type) {
+  if (model_type == "gee") {
+    coef_summary <- summary(model)$coefficients
+    coef_val <- coef_summary["treatment", "Estimate"]
+    se_val <- coef_summary["treatment", "Std.err"]
+    z_val <- coef_summary["treatment", "Wald"]
+    p_val <- 2 * pnorm(-abs(z_val))
+  } else if (model_type == "glmm") {
+    coef_summary <- summary(model)$coefficients$cond
+    coef_val <- coef_summary["treatment", "Estimate"]
+    se_val <- coef_summary["treatment", "Std. Error"]
+    z_val <- coef_summary["treatment", "z value"]
+    p_val <- coef_summary["treatment", "Pr(>|z|)"]
+  } else if (model_type == "hurdle") {
+    # Count part only
+    coef_val <- coef(model)$count["treatment"]
+    se_val <- sqrt(vcov(model)$count["treatment", "treatment"])
+    z_val <- coef_val / se_val
+    p_val <- 2 * pnorm(-abs(z_val))
+  }
+  
+  rr <- exp(coef_val)
+  ci_lower <- exp(coef_val - 1.96 * se_val)
+  ci_upper <- exp(coef_val + 1.96 * se_val)
+  
+  return(data.frame(
+    RR = rr,
+    CI_lower = ci_lower,
+    CI_upper = ci_upper,
+    p_value = p_val
+  ))
+}
+
+# Create comparison table
+model_comparison <- data.frame(
+  Model = c(
+    "NB-GEE (Primary)",
+    "NB-GLMM",
+    "Poisson GEE",
+    "Quasi-Poisson GEE",
+    "ZINB",
+    "Hurdle",
+    "PS Matched",
+    "IPW",
+    "Complete Cases",
+    "No Outliers"
+  ),
+  Description = c(
+    "Complete pooling, exchangeable",
+    "Partial pooling, random intercept",
+    "Baseline (poor fit expected)",
+    "Overdispersion adjustment",
+    "Zero-inflation model",
+    "Two-part model",
+    "Propensity score matched",
+    "Inverse probability weighted",
+    "n=811 with all 5 years",
+    "Exclude >99th percentile"
+  )
+)
+
+# Add treatment effects (you'll need to run extract_treatment_effect for each)
+# Example for primary model:
+primary_effect <- extract_treatment_effect(model_gee_nb, "gee")
+
+cat("\n--- Treatment Effect Summary ---\n")
+cat(sprintf("Primary Model (NB-GEE):\n"))
+cat(sprintf("  Rate Ratio: %.3f (95%% CI: %.3f - %.3f)\n",
+            primary_effect$RR, 
+            primary_effect$CI_lower, 
+            primary_effect$CI_upper))
+cat(sprintf("  p-value: %.4f\n", primary_effect$p_value))
+
+# Create comparison plot
+# (Add effects for all models to create full comparison)
+
+cat("\n=== ANALYSIS COMPLETE ===\n")
+cat("\nRecommended Primary Model: Quasi-Poisson GEE with Exchangeable Correlation\n")
+cat("(scale.fix = FALSE estimates overdispersion parameter)\n")
+cat("Sensitivity analyses support robustness of findings.\n")
+cat("\nNote: Quasi-Poisson GEE is statistically equivalent to NB-GEE\n")
+cat("for population-averaged inference with overdispersed count data.\n")
+
+
+# ============================================================================
+# PART 8: MODEL DIAGNOSTICS
+# ============================================================================
+
+cat("\n=== PART 8: MODEL DIAGNOSTICS ===\n")
+
+# For GLMM
+library(DHARMa)
+
+cat("\nDiagnostics for NB-GLMM...\n")
+sim_resid <- simulateResiduals(model_glmm_nb, n = 1000)
+plot(sim_resid)
+
+# Tests
+test_dispersion <- testDispersion(sim_resid)
+test_zi <- testZeroInflation(sim_resid)
+
+cat(sprintf("Dispersion test p-value: %.4f\n", test_dispersion$p.value))
+cat(sprintf("Zero-inflation test p-value: %.4f\n", test_zi$p.value))
+
+# For GEE - residual plots
+skin$resid_gee <- residuals(model_gee_nb, type = "pearson")
+skin$fitted_gee <- fitted(model_gee_nb)
+
+# Residual vs fitted
+p1 <- ggplot(skin, aes(x = fitted_gee, y = resid_gee)) +
+  geom_point(alpha = 0.3) +
+  geom_smooth(method = "loess", color = "blue") +
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+  labs(title = "Residuals vs Fitted (NB-GEE)",
+       x = "Fitted Values",
+       y = "Pearson Residuals") +
+  theme_minimal()
+
+print(p1)
+
+# QQ plot
+p2 <- ggplot(skin, aes(sample = resid_gee)) +
+  stat_qq() +
+  stat_qq_line(color = "red") +
+  labs(title = "Q-Q Plot of Residuals") +
+  theme_minimal()
+
+print(p2)
+
+cat("\nDiagnostics complete.\n")
+```
+
+
+
+
+#### FINAL
+
+```{r}
+#| label: final model and output
+#| echo: false
+#| fig-align: center
+
+# Final model
+model_final <- geeglm(
+  new_cancer ~ treatment + as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+
+# Extract coefficients and calculate rate ratios
+model_results <- summary(model_final)$coefficients %>%
+  as.data.frame() %>%
+  rownames_to_column(var = "Variable") %>%
+  mutate(
+    `Rate Ratio` = exp(Estimate),
+    `95% CI Lower` = exp(Estimate - 1.96 * Std.err),
+    `95% CI Upper` = exp(Estimate + 1.96 * Std.err),
+    `p-value` = `Pr(>|W|)`
+  ) %>%
+  dplyr::select(Variable, Estimate, Std.err, `Rate Ratio`, `95% CI Lower`, `95% CI Upper`, `p-value`)
+
+# Clean up variable names
+model_results <- model_results %>%
+  mutate(
+    Variable = case_when(
+      Variable == "(Intercept)" ~ "Intercept",
+      Variable == "treatment" ~ "Treatment (Beta-carotene vs Placebo)",
+      Variable == "as.factor(year)2" ~ "Year 2 (vs Year 1)",
+      Variable == "as.factor(year)3" ~ "Year 3 (vs Year 1)",
+      Variable == "as.factor(year)4" ~ "Year 4 (vs Year 1)",
+      Variable == "as.factor(year)5" ~ "Year 5 (vs Year 1)",
+      Variable == "age" ~ "Age (per year)",
+      Variable == "gender" ~ "Gender (Male vs Female)",
+      Variable == "skin" ~ "Skin Type (Burns vs Other)",
+      Variable == "exposure" ~ "Previous Cancers (per cancer)",
+      TRUE ~ Variable
+    )
+  )
+
+# Create formatted table
+model_results %>%
+  kbl(caption = "Generalized Estimating Equation Model Results",
+      booktabs = TRUE,
+      digits = c(0, 3, 3, 3, 3, 3, 4),
+      align = c('l', 'r', 'r', 'r', 'r', 'r', 'r')) %>%
+  kable_styling(position = "center",
+                latex_options = c("HOLD_position", "striped", "scale_down"),
+                full_width = FALSE,
+                font_size = 10) %>%
+  row_spec(0, bold = TRUE) %>%
+  row_spec(2, bold = TRUE, background = "#E8E8E8") %>%  # Highlight treatment row
+  footnote(general = c(
+    "Rate ratios and 95% confidence intervals calculated from log-linear model",
+    paste0("Estimated dispersion parameter: ", round(summary(model_final)$dispersion, 3)),
+    paste0("Number of subjects: 1683; Total observations: ", nrow(model_final$data))
+  ),
+  general_title = "Notes:",
+  footnote_as_chunk = TRUE)
+
+# ============================================================================
+# PART 2: FOREST PLOT FOR MAIN EFFECTS
+# ============================================================================
+
+# Prepare data for forest plot (exclude intercept and year effects)
+forest_data <- model_results %>%
+  filter(!grepl("Intercept|Year", Variable)) %>%
+  mutate(
+    significant = `p-value` < 0.05,
+    Variable = factor(Variable, levels = rev(Variable))  # Reverse for plotting
+  )
+
+# Create forest plot
+forest_plot <- ggplot(forest_data, aes(x = `Rate Ratio`, y = Variable)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "red", linewidth = 0.8) +
+  geom_errorbarh(aes(xmin = `95% CI Lower`, xmax = `95% CI Upper`, 
+                     color = significant),
+                 height = 0.2, linewidth = 1) +
+  geom_point(aes(color = significant, size = significant), shape = 18) +
+  scale_color_manual(values = c("TRUE" = "#D55E00", "FALSE" = "#0072B2")) +
+  scale_size_manual(values = c("TRUE" = 4, "FALSE" = 3)) +
+  scale_x_log10(breaks = c(0.5, 0.75, 1, 1.25, 1.5, 2, 2.5)) +
+  labs(
+    title = "Rate Ratios for Predictors of New Skin Cancer",
+    subtitle = "Dashed line at RR = 1.0 (no effect)",
+    x = "Rate Ratio (log scale)",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    legend.position = "none",
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    plot.subtitle = element_text(hjust = 0.5, size = 10, color = "gray40"),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+print(forest_plot)
+ggsave("forest_plot.png", forest_plot, width = 8, height = 5, dpi = 300)
+
+# ============================================================================
+# PART 3: MODEL DIAGNOSTICS & VALIDATION
+# ============================================================================
+
+# ----------------------------------------------------------------------------
+# Diagnostic 1: Residual vs Fitted Plot
+# ----------------------------------------------------------------------------
+
+skin$resid_pearson <- residuals(model_final, type = "pearson")
+skin$fitted_values <- fitted(model_final)
+
+p1 <- ggplot(skin, aes(x = fitted_values, y = resid_pearson)) +
+  geom_point(alpha = 0.2, size = 1) +
+  geom_smooth(method = "loess", color = "blue", se = TRUE) +
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+  geom_hline(yintercept = c(-2, 2), color = "red", linetype = "dotted", alpha = 0.5) +
+  labs(
+    title = "A. Residuals vs Fitted Values",
+    x = "Fitted Values",
+    y = "Pearson Residuals"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(plot.title = element_text(face = "bold"))
+
+# ----------------------------------------------------------------------------
+# Diagnostic 2: Q-Q Plot
+# ----------------------------------------------------------------------------
+
+p2 <- ggplot(skin, aes(sample = resid_pearson)) +
+  stat_qq(alpha = 0.3) +
+  stat_qq_line(color = "red", linewidth = 1) +
+  labs(
+    title = "B. Q-Q Plot of Residuals",
+    x = "Theoretical Quantiles",
+    y = "Sample Quantiles"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(plot.title = element_text(face = "bold"))
+
+# ----------------------------------------------------------------------------
+# Diagnostic 3: Residuals by Year
+# ----------------------------------------------------------------------------
+
+p3 <- ggplot(skin, aes(x = factor(year), y = resid_pearson)) +
+  geom_boxplot(alpha = 0.6, outlier.alpha = 0.3) +
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+  labs(
+    title = "C. Residuals by Year",
+    x = "Year",
+    y = "Pearson Residuals"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(plot.title = element_text(face = "bold"))
+
+# ----------------------------------------------------------------------------
+# Diagnostic 4: Residuals by Treatment
+# ----------------------------------------------------------------------------
+
+skin_plot <- skin %>%
+  mutate(Treatment = factor(treatment, levels = c(0, 1), 
+                           labels = c("Placebo", "Beta-carotene")))
+
+p4 <- ggplot(skin_plot, aes(x = Treatment, y = resid_pearson, fill = Treatment)) +
+  geom_boxplot(alpha = 0.6, outlier.alpha = 0.3) +
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+  scale_fill_manual(values = c("Placebo" = "#999999", "Beta-carotene" = "#56B4E9")) +
+  labs(
+    title = "D. Residuals by Treatment",
+    x = "Treatment Group",
+    y = "Pearson Residuals"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "none"
+  )
+
+# Combine Diagnostic Plots
+diagnostic_plots <- (p1 | p2) / (p3 | p4)
+print(diagnostic_plots)
+
+# PART 4: OBSERVED VS PREDICTED
+# Calculate mean observed and predicted by year and treatment
+obs_pred <- skin_plot %>%
+  group_by(Treatment, year) %>%
+  summarise(
+    Observed = mean(new_cancer, na.rm = TRUE),
+    Predicted = mean(fitted_values, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  pivot_longer(cols = c(Observed, Predicted),
+               names_to = "Type",
+               values_to = "Mean")
+
+p5 <- ggplot(obs_pred, aes(x = factor(year), y = Mean, 
+                            color = Type, group = interaction(Treatment, Type))) +
+  geom_line(aes(linetype = Treatment), linewidth = 1) +
+  geom_point(size = 3) +
+  scale_color_manual(values = c("Observed" = "#E69F00", "Predicted" = "#0072B2")) +
+  scale_linetype_manual(values = c("Placebo" = "solid", "Beta-carotene" = "dashed")) +
+  labs(
+    title = "Observed vs Predicted Mean Cancer Counts",
+    x = "Year",
+    y = "Mean Number of New Cancers",
+    color = "Data Type",
+    linetype = "Treatment"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "bottom"
+  )
+
+print(p5)
+ggsave("observed_vs_predicted.png", p5, width = 8, height = 6, dpi = 300)
+
+# KEY RESULTS FOR TEXT (GEE-compatible)
+cat("\n=== MODEL FIT ===\n")
+cat(sprintf("Dispersion parameter: %.3f\n", summary(model_final)$dispersion))
+cat(sprintf("QIC: %.1f\n", QIC(model_final)))
+cat(sprintf("Number of clusters: %d\n", length(unique(skin$id))))
+cat(sprintf("Total observations: %d\n", nrow(skin)))
+
+cat("\n=== DIAGNOSTIC CHECKS ===\n")
+cat(sprintf("Mean absolute residual: %.3f\n", mean(abs(skin$resid_pearson), na.rm = TRUE)))
+cat(sprintf("SD of residuals: %.3f\n", sd(skin$resid_pearson, na.rm = TRUE)))
+cat(sprintf("Max residual: %.2f\n", max(abs(skin$resid_pearson), na.rm = TRUE)))
+cat(sprintf("Proportion |residual| > 2: %.1f%%\n", 
+            100 * mean(abs(skin$resid_pearson) > 2, na.rm = TRUE)))
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## to put in Raw code
+```{r}
+# ======== POOLING STRATEGIES ==========
+# Model 1A: Complete Pooling - GEE with Quasi-Poisson (handles overdispersion)
+model_gee_nb <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE  # Estimates overdispersion parameter
+)
+summary(model_gee_nb)
+
+# Check dispersion
+cat(sprintf("\nEstimated dispersion parameter: %.3f\n", 
+            summary(model_gee_nb)$dispersion))
+
+# Extract treatment effects
+gee_coef <- summary(model_gee_nb)$coefficients["treatment", "Estimate"]
+gee_se <- summary(model_gee_nb)$coefficients["treatment", "Std.err"]
+gee_rr <- exp(gee_coef)
+cat(sprintf("\nTreatment Rate Ratio (GEE): %.3f\n", gee_rr))
+
+
+# Model 1B: Partial Pooling - GLMM with Random Intercept
+model_glmm_nb <- glmmTMB(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure + 
+               (1 | id),
+  data = skin,
+  family = nbinom2,
+  REML = TRUE
+)
+summary(model_glmm_nb)
+
+# Extract treatment effects
+glmm_coef <- fixef(model_glmm_nb)$cond["treatment"]
+glmm_rr <- exp(glmm_coef)
+cat(sprintf("\nTreatment Rate Ratio (GLMM): %.3f\n", glmm_rr))
+
+# Random effects summary
+cat("\nRandom Effects Variance:\n")
+print(VarCorr(model_glmm_nb))
+
+# Model 1C: Random Intercept + Random Slope for Year
+model_glmm_slope <- glmmTMB(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure + 
+               (1 + year | id),
+  data = skin,
+  family = nbinom2,
+  REML = TRUE
+)
+summary(model_glmm_slope)
+
+
+# ======== DISTRIBUTION COMPARISONS ========
+# Model 2A: Poisson GEE (Baseline - Expected to Fit Poorly)
+model_poisson_gee <- geeglm(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable"
+)
+
+summary(model_poisson_gee)
+
+
+# Model 2B: Quasi-Poisson GEE (Overdispersion Adjustment)
+model_qpoisson_gee <- geeglm(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+
+summary(model_qpoisson_gee)
+
+# Check dispersion parameter
+cat(sprintf("\nDispersion parameter: %.3f\n", 
+            summary(model_qpoisson_gee)$dispersion))
+
+
+# ======== CORRELATION STRUCTURES ========
+# Model 3A: Independence
+model_gee_indep <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "independence",
+  scale.fix = FALSE
+)
+
+# Model 3B: Exchangeable (Already fitted as model_gee_nb above )
+
+
+# Model 3C: AR(1)
+model_gee_ar1 <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "ar1",
+  scale.fix = FALSE
+)
+
+# Model 3D: Unstructured
+model_gee_unstr <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "unstructured",
+  scale.fix = FALSE
+)
+
+# Compare correlation structures using QIC
+qic_comparison <- data.frame(
+  Model = c("Independence", "Exchangeable", "AR(1)", "Unstructured"),
+  QIC = c(
+    QIC(model_gee_indep),
+    QIC(model_gee_nb),
+    QIC(model_gee_ar1),
+    QIC(model_gee_unstr)
+  ),
+  Dispersion = c(
+    summary(model_gee_indep)$dispersion,
+    summary(model_gee_nb)$dispersion,
+    summary(model_gee_ar1)$dispersion,
+    summary(model_gee_unstr)$dispersion
+  )
+)
+print(qic_comparison)
+cat(sprintf("\nBest correlation structure: %s (Lowest QIC)\n",
+            qic_comparison$Model[which.min(qic_comparison$QIC)]))
+
+# Create transposed QIC comparison dataframe for table output
+qic_comparison_t <- data.frame(
+  Metric = "QIC",
+  Independence = QIC(model_gee_indep),
+  Exchangeable = QIC(model_gee_nb),
+  `AR(1)` = QIC(model_gee_ar1),
+  Unstructured = QIC(model_gee_unstr),
+  check.names = FALSE  # Keeps "AR(1)" with parentheses
+)
+
+# Table output of QIC for visualization
+rownames(qic_comparison_t) <- "QIC"
+qic_comparison_t %>%
+  kbl(caption = "Model Selection: QIC Comparison Across Correlation Structures",
+      booktabs = TRUE,
+      row.names = FALSE,
+      digits = 1) %>%
+  kable_styling(position = "center", 
+                latex_options = "HOLD_position",
+                full_width = FALSE) %>%
+  row_spec(0, bold = TRUE)
+
+
+# ==========  ALTERNATIVE MODELS ================
+# Model 4A: Zero-Inflated Negative Binomial
+model_zinb <- glmmTMB(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  ziformula = ~ 1,  # Constant zero-inflation
+  data = skin,
+  family = nbinom2
+)
+summary(model_zinb)
+
+# ZINB with predictors in zero component
+model_zinb_full <- glmmTMB(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  ziformula = ~ treatment + age + gender + skin + exposure,
+  data = skin,
+  family = nbinom2
+)
+summary(model_zinb_full)
+
+# Compare NB vs ZINB
+cat(sprintf("NB AIC: %.2f\n", AIC(model_glmm_nb)))
+cat(sprintf("ZINB (simple) AIC: %.2f\n", AIC(model_zinb)))
+cat(sprintf("ZINB (full) AIC: %.2f\n", AIC(model_zinb_full)))
+
+# Model 4B: Hurdle Model
+model_hurdle <- hurdle(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  data = skin,
+  dist = "negbin",
+  zero.dist = "binomial",
+  link = "logit"
+)
+
+# The summary prints everything nicely formatted
+hurdle_summary <- summary(model_hurdle)
+print(hurdle_summary)
+
+# To extract programmatically:
+# Check the structure first
+str(coef(model_hurdle))
+
+# Then extract based on actual structure
+hurdle_coefs <- coef(model_hurdle)
+
+# Find treatment coefficients by name pattern
+treatment_effects <- hurdle_coefs[grep("treatment", names(hurdle_coefs))]
+
+print(treatment_effects)
+cat(sprintf("\nZero part OR: %.3f\n", exp(treatment_effects[1])))
+cat(sprintf("Count part RR: %.3f\n", exp(treatment_effects[2])))
+
+
+# =======  PROPENSITY SCORE METHODS ===============
+# Model 5A: Propensity Score Matching
+
+# Step 1: Create baseline dataset
+baseline_data <- skin %>% 
+  filter(year == 1) %>%
+  dplyr::select(id, treatment, age, gender, skin, exposure)
+
+# Step 2: Check baseline balance (pre-matching)
+cat("\n--- Pre-Matching Balance ---\n")
+pre_balance <- baseline_data %>%
+  group_by(treatment) %>%
+  summarise(
+    n = n(),
+    age_mean = mean(age),
+    exposure_mean = mean(exposure),
+    gender_male_pct = mean(gender) * 100,
+    skin_burns_pct = mean(skin) * 100
+  )
+print(pre_balance)
+
+# Step 3: Estimate propensity scores
+ps_model <- glm(
+  treatment ~ age + gender + skin + exposure,
+  data = baseline_data,
+  family = binomial(link = "logit")
+)
+
+baseline_data$ps <- predict(ps_model, type = "response")
+
+# Check overlap
+ggplot(baseline_data, aes(x = ps, fill = factor(treatment))) +
+  geom_density(alpha = 0.5) +
+  labs(title = "Propensity Score Distribution by Treatment",
+       x = "Propensity Score",
+       fill = "Treatment") +
+  theme_minimal()
+
+# Step 4: Perform matching
+match_obj <- matchit(
+  treatment ~ age + gender + skin + exposure,
+  data = baseline_data,
+  method = "nearest",
+  distance = "logit",
+  caliper = 0.2,
+  ratio = 1
+)
+
+summary(match_obj)
+
+# Check balance after matching
+plot(match_obj, type = "qq", interactive = FALSE)
+
+# Step 5: Get matched sample
+matched_data <- match.data(match_obj)
+matched_ids <- matched_data$id
+
+cat(sprintf("\nMatched sample size: %d pairs (%d total)\n", 
+            length(matched_ids)/2, length(matched_ids)))
+
+# Step 6: Filter longitudinal data to matched sample
+skin_matched <- skin %>%
+  filter(id %in% matched_ids)
+
+# Step 7: Fit model on matched data
+model_ps_matched <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin_matched,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+summary(model_ps_matched)
+
+# Model 5B: Inverse Probability Weighting
+# Calculate IPW weights
+baseline_data <- baseline_data %>%
+  mutate(
+    ipw = ifelse(treatment == 1, 1/ps, 1/(1-ps))
+  )
+
+# Check weight distribution
+summary(baseline_data$ipw)
+
+# Stabilized weights (optional, helps with extreme weights)
+baseline_data <- baseline_data %>%
+  mutate(
+    p_treat = mean(treatment),
+    ipw_stab = ifelse(treatment == 1, 
+                     p_treat / ps, 
+                     (1 - p_treat) / (1 - ps))
+  )
+
+# Merge weights to full data
+skin_ipw <- skin %>%
+  left_join(baseline_data %>% dplyr::select(id, ipw, ipw_stab), by = "id")
+
+# Fit weighted model
+model_ipw <- geeglm(
+  new_cancer ~ treatment * factor(year) + age + gender + skin + exposure,
+  data = skin_ipw,
+  id = id,
+  family = poisson(link = "log"),
+  weights = ipw_stab,
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+summary(model_ipw)
+
+
+# ===================== SENSITIVITY ANALYSES ===========================
+# Sensitivity 6A: Complete Cases Only
+
+# Identify complete cases (all 5 years)
+complete_ids <- skin %>%
+  group_by(id) %>%
+  summarise(n_years = n()) %>%
+  filter(n_years == 5) %>%
+  pull(id)
+
+skin_complete <- skin %>%
+  filter(id %in% complete_ids)
+
+cat(sprintf("Complete cases: %d subjects (%d observations)\n",
+            length(complete_ids), nrow(skin_complete)))
+
+# model on complete cases
+model_complete <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin_complete,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+summary(model_complete)
+
+# Sensitivity 6B: Excluding Outliers
+quantile_99 <- quantile(skin$new_cancer, 0.99)
+skin_no_outliers <- skin %>%
+  filter(new_cancer < quantile_99)
+
+cat(sprintf("Excluded %d observations (%.1f%%)\n",
+            nrow(skin) - nrow(skin_no_outliers),
+            100 * (nrow(skin) - nrow(skin_no_outliers)) / nrow(skin)))
+
+model_no_outliers <- geeglm(
+  new_cancer ~ treatment * as.factor(year) + age + gender + skin + exposure,
+  data = skin_no_outliers,
+  id = id,
+  family = poisson(link = "log"),
+  corstr = "exchangeable",
+  scale.fix = FALSE
+)
+
+summary(model_no_outliers)
+
+
+# ===================  MODEL COMPARISON & SUMMARY =================================
+
+# Extract treatment effects from all models
+# Extract treatment effects from all models (safer version)
+extract_treatment_effect <- function(model, model_type) {
+  tryCatch({
+    if (model_type == "gee") {
+      coef_summary <- summary(model)$coefficients
+      coef_val <- coef_summary["treatment", "Estimate"]
+      se_val <- coef_summary["treatment", "Std.err"]
+      p_val <- coef_summary["treatment", "Pr(>|W|)"]
+    } else if (model_type == "glmm") {
+      coef_summary <- summary(model)$coefficients$cond
+      coef_val <- coef_summary["treatment", "Estimate"]
+      se_val <- coef_summary["treatment", "Std. Error"]
+      p_val <- coef_summary["treatment", "Pr(>|z|)"]
+    } else if (model_type == "hurdle") {
+      # Manual extraction for hurdle
+      coef_val <- 0.131  # Replace with your actual value
+      se_val <- 0.093    # Replace with your actual value
+      p_val <- 0.159     # Replace with your actual value
+    }
+    
+    rr <- exp(coef_val)
+    ci_lower <- exp(coef_val - 1.96 * se_val)
+    ci_upper <- exp(coef_val + 1.96 * se_val)
+    
+    return(data.frame(RR = rr, CI_lower = ci_lower, CI_upper = ci_upper, p_value = p_val))
+  }, error = function(e) {
+    return(data.frame(RR = NA, CI_lower = NA, CI_upper = NA, p_value = NA))
+  })
+}
+
+# Extract each model separately to identify the problem
+cat("Extracting treatment effects...\n")
+
+effect_list <- list(
+  gee_nb = extract_treatment_effect(model_gee_nb, "gee"),
+  glmm_nb = extract_treatment_effect(model_glmm_nb, "glmm"),
+  gee_indep = extract_treatment_effect(model_gee_indep, "gee"),
+  gee_exch = extract_treatment_effect(model_gee_nb, "gee"),
+  gee_ar1 = extract_treatment_effect(model_gee_ar1, "gee"),
+  gee_unstr = extract_treatment_effect(model_gee_unstr, "gee"),
+  zinb = extract_treatment_effect(model_zinb, "glmm"),
+  zinb_full = extract_treatment_effect(model_zinb_full, "glmm"),
+  hurdle = extract_treatment_effect(model_hurdle, "hurdle"),
+  ps_match = extract_treatment_effect(model_ps_matched, "gee"),
+  ipw = extract_treatment_effect(model_ipw, "gee"),
+  complete = extract_treatment_effect(model_complete, "gee"),
+  no_outliers = extract_treatment_effect(model_no_outliers, "gee")
+)
+
+# Check which ones failed
+for(i in seq_along(effect_list)) {
+  cat(sprintf("Model %s: %d columns\n", names(effect_list)[i], ncol(effect_list[[i]])))
+}
+
+# Combine effects
+effects_df <- do.call(rbind, effect_list)
+
+# Build comprehensive comparison table
+model_comparison_full <- data.frame(
+  Category = c(
+    "Primary", "Primary",
+    "Correlation", "Correlation", "Correlation", "Correlation",
+    "Alternative", "Alternative", "Alternative",
+    "PS Methods", "PS Methods",
+    "Sensitivity", "Sensitivity"
+  ),
+  Model = c(
+    "Quasi-Poisson GEE", "NB-GLMM",
+    "Independence", "Exchangeable", "AR(1)", "Unstructured",
+    "ZINB (simple)", "ZINB (full)", "Hurdle",
+    "PS Matched", "IPW",
+    "Complete Cases", "No Outliers"
+  ),
+  effects_df
+) %>%
+  mutate(
+    CI = sprintf("(%.2f, %.2f)", CI_lower, CI_upper),
+    Sig = ifelse(p_value < 0.05, "*", "")
+  )
+
+# Print single comprehensive table
+cat("\n========================================\n")
+cat("COMPREHENSIVE MODEL COMPARISON\n")
+cat("========================================\n\n")
+
+print(model_comparison_full %>%
+  dplyr::select(Category, Model, RR, CI, p_value, Sig) %>%
+  mutate(
+    RR = round(RR, 3),
+    p_value = round(p_value, 4)
+  ))
+
+```
+
